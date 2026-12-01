@@ -987,6 +987,11 @@ pub fn run() {
                 click_visible: false,
                 click_hidden_at: None,
             }));
+            // 카드 창(hover, click)은 AppState를 넣은 뒤에 만든다 (tauri.conf.json에서 create: false).
+            // 먼저 만들면 페이지의 theme 호출이나 창 이벤트가 setup보다 먼저 와서 lock()이 패닉한다 — 켜자마자 꺼졌다.
+            for config in &app.config().app.windows {
+                WebviewWindowBuilder::from_config(app.handle(), config)?.build()?;
+            }
             // 자동 실행 등록은 이름만 보고 "켜짐"으로 판단한다 → 설치판은 켤 때마다 지금 exe 경로로 다시 등록한다
             // (개발판에서 켰거나 다른 위치에 다시 설치했으면 옛 경로가 실행되므로).
             #[cfg(not(debug_assertions))]

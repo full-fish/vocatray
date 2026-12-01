@@ -13,6 +13,7 @@
     "windows": [
       {
         "label": "hover",
+        "create": false,
         "url": "index.html#hover",
         "title": "VocaTray",
         "width": 240,
@@ -28,6 +29,7 @@
       },
       {
         "label": "click",
+        "create": false,
         "url": "index.html#click",
         "title": "VocaTray",
         "width": 240,
