@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="stylesheet" href="/src/styles.css" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>VocaTray · 바탕화면 단어</title>
+    <script type="module" src="/src/desk.ts" defer></script>
+  </head>
+
+  <body>
+    <!-- 바탕화면 단어 창 — 클릭하면 외웠어요, 끌면 옮기기, 마우스를 올려 두면 숨긴 내용이 펼쳐진다 (desk.ts) -->
+    <article id="desk">
+      <section id="entry">
+        <header>
+          <h1 id="word"></h1>
+          <span id="phonetic"></span>
+        </header>
+        <ul id="senses"></ul>
+        <div id="examples"></div>
+      </section>
+      <p id="done" hidden>이 단어장을 다 외웠어요 🎉</p>
+    </article>
+  </body>
+</html>

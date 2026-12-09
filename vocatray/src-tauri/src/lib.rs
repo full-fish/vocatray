@@ -9,6 +9,7 @@
 //! 외운 단어 창(`words`)과 퀴즈 창(`quiz`)은 트레이 메뉴에서 열 때 만들고 닫으면 없앤다.
 //! 옵션을 켜면 이 창들이 카드처럼 트레이 위에 작게 뜨고, 포커스를 잃으면 닫힌다.
 
+mod desk;
 mod gdrive;
 mod picker;
 mod placement;
@@ -153,6 +154,10 @@ impl AppState {
 
     fn advance(&mut self) {
         let candidates = self.candidates();
+        // 다 외워서 보여 줄 단어가 없으면 그대로 둔다 — [◀ 이전]으로 돌아갈 마지막 단어를 지우지 않게
+        if self.current.is_none() && candidates.is_empty() {
+            return;
+        }
         self.previous = self.current.take();
         self.current = match self.upcoming.take() {
             Some(key) if candidates.contains(&key) => Some(key),
@@ -175,14 +180,37 @@ impl AppState {
         self.upcoming = None;
     }
 
+    /// [외웠어요] — 지금 단어를 외움으로 기록하고 다음 단어로. 기록했으면 `true` (저장은 부르는 쪽이 한다).
+    /// [◀ 이전]으로 돌아온 이미 외운 단어는 기록을 다시 쓰지 않고 넘어가기만 한다.
+    fn memorize_current(&mut self) -> bool {
+        let recorded = match self.current.clone() {
+            Some(key) if !self.progress.is_memorized(&key) => {
+                self.progress.set_memorized(&key, true, store::now());
+                true
+            }
+            _ => false,
+        };
+        self.advance();
+        recorded
+    }
+
+    /// 다시 켰을 때 — 저장된 현재 단어가 지금 단어장의 안 외운 단어면 그 단어로 시작한다.
+    fn restore_current(&mut self, key: Option<String>) {
+        if let Some(key) = key.filter(|key| self.candidates().contains(key)) {
+            self.current = Some(key);
+        }
+    }
+
+    /// 현재 단어 (지금 단어장에서 찾은 것)
+    fn current_entry(&self) -> Option<Word> {
+        let key = self.current.as_ref()?;
+        self.book().words.iter().find(|w| &w.key() == key).cloned()
+    }
+
     fn payload(&mut self, card: Card) -> CardPayload {
         self.seq += 1;
+        let word = self.current_entry();
         let book = self.book();
-        let word = self
-            .current
-            .as_ref()
-            .and_then(|key| book.words.iter().find(|w| &w.key() == key))
-            .cloned();
         CardPayload {
             card,
             seq: self.seq,
@@ -229,6 +257,8 @@ fn present(app: &AppHandle, card: Card) {
     if let Err(e) = app.emit("card", payload) {
         eprintln!("카드 이벤트 전송 실패: {e}");
     }
+    // 카드 명령과 호버, 클릭이 모두 여기를 지난다 — 현재 단어가 바뀌었으면 바탕화면 창도 바꾼다
+    desk::sync(app);
 }
 
 fn hide(app: &AppHandle, card: Card) {
@@ -407,11 +437,9 @@ fn card_ready(app: AppHandle, card: Card, seq: u64, height: f64) {
 fn memorize(app: AppHandle) {
     {
         let mut s = lock(&app);
-        if let Some(key) = s.current.clone() {
-            s.progress.set_memorized(&key, true, store::now());
+        if s.memorize_current() {
             s.save();
         }
-        s.advance();
     }
     progress_changed(&app);
     present(&app, Card::Click);
@@ -620,12 +648,16 @@ fn on_menu_event(app: &AppHandle, event: MenuEvent) {
         "quiz" => return open_window(app, "quiz", "퀴즈", (340.0, 400.0)),
         "stats" => return open_window(app, "stats", "통계", (340.0, 420.0)),
         "popup-windows" => return toggle_popup_windows(app),
+        "desk" => return desk::toggle(app),
         "autostart" => return toggle_autostart(app),
         "update" => return update::check_now(app),
         _ => {}
     }
     if let Some(theme) = id.strip_prefix("theme:") {
         return set_theme(app, theme);
+    }
+    if let Some(mode) = id.strip_prefix("desk-mode:") {
+        return desk::set_mode(app, mode);
     }
     let Some(book_id) = id.strip_prefix("book:") else {
         return;
@@ -637,6 +669,7 @@ fn on_menu_event(app: &AppHandle, event: MenuEvent) {
         s.reset_words();
     }
     check_book(app, book_id);
+    desk::sync(app);
     sync::notify(app, sync::Command::Changed);
 }
 
@@ -814,6 +847,7 @@ fn merge_remote(app: &AppHandle, remote: &[Progress]) {
     let _ = app.emit("progress", ());
     if let Some(book) = book_changed {
         check_book(app, &book);
+        desk::sync(app);
     }
 }
 
@@ -830,8 +864,9 @@ fn show_sync_status(app: &AppHandle, status: &str, connected: bool, busy: bool) 
 fn on_window_event(window: &Window, event: &WindowEvent) {
     match event {
         // 카드 창은 닫지 않고 숨기기만 한다 (Alt+F4 등) — 닫히면 다시 띄울 창이 없다.
+        // 바탕화면 창도 사용자가 닫을 수 없다 (끄기는 옵션에서만, desk::toggle은 destroy로 없앤다).
         // 외운 단어 창·퀴즈 창은 그냥 닫힌다.
-        WindowEvent::CloseRequested { api, .. } if matches!(window.label(), "hover" | "click") => {
+        WindowEvent::CloseRequested { api, .. } if matches!(window.label(), "hover" | "click" | "desk") => {
             api.prevent_close();
             let _ = window.hide();
         }
@@ -867,14 +902,21 @@ fn on_window_event(window: &Window, event: &WindowEvent) {
 }
 
 fn build_tray(app: &AppHandle) -> tauri::Result<()> {
-    let (books, selected, popup_windows, theme) = {
+    let (books, selected, popup_windows, theme, desk_on, desk_mode) = {
         let s = lock(app);
         let books: Vec<(String, String)> = s
             .books
             .iter()
             .map(|b| (b.id.clone(), format!("{} ({}단어)", b.title, b.words.len())))
             .collect();
-        (books, s.book().id.clone(), s.settings.popup_windows, s.settings.theme.clone())
+        (
+            books,
+            s.book().id.clone(),
+            s.settings.popup_windows,
+            s.settings.theme.clone(),
+            s.settings.desk,
+            s.settings.desk_mode().to_string(),
+        )
     };
     let mut submenu = SubmenuBuilder::new(app, "단어장");
     let mut book_items = Vec::new();
@@ -903,9 +945,12 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         themes = themes.item(&item);
         theme_items.push(item);
     }
+    let (desk_item, desk_modes) = desk::menu_items(app, desk_on, &desk_mode)?;
     let options = SubmenuBuilder::new(app, "옵션")
         .item(&autostart)
         .item(&popup_item)
+        .item(&desk_item)
+        .item(&desk_modes)
         .item(&themes.build()?)
         .text("update", "업데이트 확인…")
         .build()?;
@@ -962,7 +1007,13 @@ pub fn run() {
             book_list,
             dont_know,
             stats,
-            theme
+            theme,
+            desk::desk_word,
+            desk::desk_memorize,
+            desk::desk_drag_start,
+            desk::desk_drag_to,
+            desk::desk_drag_end,
+            desk::fit_desk
         ])
         .on_window_event(on_window_event)
         .setup(|app| {
@@ -970,10 +1021,12 @@ pub fn run() {
             std::fs::create_dir_all(&data_dir)?;
             let device = store::load_or_create_device(&data_dir)?;
             let progress = store::load_progress(&data_dir, &device.device_id)?;
-            app.manage(Mutex::new(AppState {
+            let settings = store::load_settings(&data_dir);
+            let saved_word = settings.current_word.clone();
+            let mut state = AppState {
                 books: wordbook::bundled()?,
                 data_dir: data_dir.clone(),
-                settings: store::load_settings(&data_dir),
+                settings,
                 progress,
                 picker: Picker::new(),
                 current: None,
@@ -986,11 +1039,18 @@ pub fn run() {
                 seq: 0,
                 click_visible: false,
                 click_hidden_at: None,
-            }));
+            };
+            state.restore_current(saved_word);
+            let desk_on = state.settings.desk;
+            app.manage(Mutex::new(state));
+            app.manage(desk::DeskDrag::default());
             // 카드 창(hover, click)은 AppState를 넣은 뒤에 만든다 (tauri.conf.json에서 create: false).
             // 먼저 만들면 페이지의 theme 호출이나 창 이벤트가 setup보다 먼저 와서 lock()이 패닉한다 — 켜자마자 꺼졌다.
             for config in &app.config().app.windows {
                 WebviewWindowBuilder::from_config(app.handle(), config)?.build()?;
+            }
+            if desk_on {
+                desk::open(app.handle());
             }
             // 자동 실행 등록은 이름만 보고 "켜짐"으로 판단한다 → 설치판은 켤 때마다 지금 exe 경로로 다시 등록한다
             // (개발판에서 켰거나 다른 위치에 다시 설치했으면 옛 경로가 실행되므로).
@@ -1038,8 +1098,7 @@ mod tests {
     /// [외웠어요] — 지금 단어를 외우고 다음 단어로
     fn memorize(s: &mut AppState) -> String {
         let key = s.current.clone().unwrap();
-        s.progress.set_memorized(&key, true, store::now());
-        s.advance();
+        s.memorize_current();
         key
     }
 
@@ -1092,6 +1151,65 @@ mod tests {
         assert_eq!(keys(false), ["a"], "외운 단어 중 진짜 외운 b는 빠진다");
         assert_eq!(keys(true), ["a", "c"], "안 외운 c도 나온다");
         assert!(s.quiz_candidates(Some("없는 단어장"), false).len() == 1, "없는 단어장이면 모든 단어장");
+    }
+
+    #[test]
+    fn memorize_current_moves_on_like_the_card_and_keeps_back_working() {
+        let mut s = state(&["a", "b", "c"]);
+        s.advance();
+        let first = s.current.clone().unwrap();
+        assert!(s.memorize_current());
+        assert!(s.progress.is_memorized(&first));
+        assert_eq!(s.previous.as_deref(), Some(first.as_str()));
+        assert_ne!(s.current.as_deref(), Some(first.as_str()));
+
+        s.back(); // 트레이 카드 ◀ — 이미 외운 단어로 돌아왔다
+        let at = s.progress.words[&first].at.clone();
+        assert!(!s.memorize_current(), "이미 외운 단어는 기록을 다시 쓰지 않는다");
+        assert_eq!(s.progress.words[&first].at, at);
+        assert_ne!(s.current.as_deref(), Some(first.as_str()), "다음 단어로 넘어간다");
+    }
+
+    #[test]
+    fn restores_saved_word_only_while_it_is_still_a_candidate() {
+        let mut s = state(&["a", "b"]);
+        s.restore_current(Some("b".into()));
+        assert_eq!(s.current.as_deref(), Some("b"));
+
+        let mut s = state(&["a", "b"]);
+        s.progress.set_memorized("b", true, store::now());
+        s.restore_current(Some("b".into()));
+        assert_eq!(s.current, None, "그사이 외운 단어면 새로 고른다");
+        s.restore_current(Some("zzz".into()));
+        assert_eq!(s.current, None, "다른 단어장 단어면 새로 고른다");
+    }
+
+    #[test]
+    fn advancing_a_finished_book_keeps_back_to_the_last_word() {
+        let mut s = state(&["a"]);
+        s.advance();
+        s.memorize_current(); // 바탕화면 창에서 마지막 단어를 외웠다
+        assert_eq!(s.previous.as_deref(), Some("a"));
+        s.advance(); // 트레이 호버, 클릭은 단어가 없으면 advance부터 한다
+        assert_eq!(s.current, None);
+        assert_eq!(s.previous.as_deref(), Some("a"), "[◀ 이전]으로 돌아갈 단어가 남아 있어야 한다");
+        assert!(s.payload(Card::Click).has_previous);
+    }
+
+    #[test]
+    fn desk_does_not_skip_past_a_finished_book() {
+        let dir = std::env::temp_dir().join(format!("vocatray-test-{:016x}", fastrand::u64(..)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = state(&["a"]);
+        s.data_dir = dir.clone(); // prepare가 현재 단어를 settings.json에 적는다
+        s.settings.desk = true;
+        desk::prepare(&mut s);
+        assert_eq!(s.current.as_deref(), Some("a"), "창이 켜져 있으면 단어를 고른다");
+        s.memorize_current(); // 마지막 단어를 외웠다
+        desk::prepare(&mut s);
+        assert_eq!(s.current, None);
+        assert_eq!(s.previous.as_deref(), Some("a"), "[◀ 이전]으로 돌아갈 단어가 남아 있어야 한다");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
