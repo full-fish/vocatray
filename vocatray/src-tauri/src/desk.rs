@@ -1,0 +1,278 @@
+//! 바탕화면 단어 창 — 옵션에서 켜면 화면 한쪽에 늘 떠 있는 작은 단어 창 (설계: docs/superpowers/specs/2026-12-09-desk-word-window-design.md).
+//!
+//! 트레이 카드와 같은 현재 단어(`AppState.current`)를 보여 준다. 현재 단어가 바뀌는 곳마다 `sync`가
+//! 그 단어를 `settings.json`에 적고(다시 켜도 이어 보이게) 창에 `desk` 이벤트로 보낸다.
+//! 창은 포커스를 받지 않는다 — 클릭해도 쓰던 프로그램의 포커스가 그대로다.
+//! 위치는 왼쪽 아래 모서리(기준점)로 기억한다. 펼치면 위로 늘어나고 접으면 아래로 줄어든다.
+
+use std::sync::{Mutex, MutexGuard};
+
+use serde::Serialize;
+use tauri::menu::{CheckMenuItem, CheckMenuItemBuilder, Submenu, SubmenuBuilder};
+use tauri::{
+    AppHandle, Emitter, Manager, Monitor, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindow,
+    WebviewWindowBuilder, Wry,
+};
+
+use super::{AppState, Card, lock, present, progress_changed};
+use crate::placement::{Area, area_at, default_desk_anchor, place_desk};
+use crate::store;
+use crate::wordbook::Word;
+
+const LABEL: &str = "desk";
+/// 기본 위치에서 화면 가장자리와의 여백 (논리 픽셀, 카드와 같다)
+const GAP: f64 = 6.0;
+/// 옵션 › 바탕화면 창 내용 — (설정 값, 메뉴 이름)
+const MODES: [(&str, &str); 3] = [("word", "단어만"), ("meaning", "단어와 뜻"), ("all", "단어, 뜻, 예문")];
+
+#[derive(Clone, Serialize)]
+pub struct DeskPayload {
+    /// `None`이면 단어장을 다 외운 것
+    word: Option<Word>,
+    /// "word", "meaning", "all" — 접힌 상태에 보일 내용
+    mode: String,
+}
+
+/// 옵션 메뉴의 바탕화면 창 항목 (`BookItems`와 같은 이유로 `AppState` 밖에 둔다)
+pub struct DeskMenu {
+    toggle: CheckMenuItem<Wry>,
+    modes: Vec<CheckMenuItem<Wry>>,
+}
+
+/// 끄는 중이면 시작할 때의 창 위치와 커서 위치 (물리 픽셀)
+#[derive(Default)]
+pub struct DeskDrag(Mutex<Option<(PhysicalPosition<i32>, PhysicalPosition<f64>)>>);
+
+fn drag_state(window: &WebviewWindow) -> MutexGuard<'_, Option<(PhysicalPosition<i32>, PhysicalPosition<f64>)>> {
+    window.state::<DeskDrag>().inner().0.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn save_settings(s: &AppState) {
+    if let Err(e) = store::save_settings(&s.data_dir, &s.settings) {
+        eprintln!("설정 저장 실패: {e}");
+    }
+}
+
+/// 옵션 메뉴의 "바탕화면 단어 창"과 "바탕화면 창 내용" 하위 메뉴를 만든다.
+pub fn menu_items(app: &AppHandle, on: bool, mode: &str) -> tauri::Result<(CheckMenuItem<Wry>, Submenu<Wry>)> {
+    let toggle = CheckMenuItemBuilder::with_id("desk", "바탕화면 단어 창").checked(on).build(app)?;
+    let mut submenu = SubmenuBuilder::new(app, "바탕화면 창 내용");
+    let mut modes = Vec::new();
+    for (id, label) in MODES {
+        let item = CheckMenuItemBuilder::with_id(format!("desk-mode:{id}"), label)
+            .checked(id == mode)
+            .build(app)?;
+        submenu = submenu.item(&item);
+        modes.push(item);
+    }
+    app.manage(DeskMenu { toggle: toggle.clone(), modes });
+    Ok((toggle, submenu.build()?))
+}
+
+/// 창을 만든다 (처음엔 숨김 — 화면이 내용을 그린 뒤 `fit_desk`가 보여 준다). 이미 있으면 그대로.
+pub fn open(app: &AppHandle) {
+    if app.get_webview_window(LABEL).is_some() {
+        return;
+    }
+    // 메뉴 이벤트(메인 스레드)에서 창을 만들면 Windows에서 멈출 수 있다 (WebView2) → 다른 스레드에서 만든다.
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let builder = WebviewWindowBuilder::new(&app, LABEL, WebviewUrl::App("desk.html".into()))
+            .title("VocaTray · 바탕화면 단어")
+            .inner_size(120.0, 30.0)
+            .decorations(false)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .resizable(false)
+            .focusable(false)
+            .focused(false)
+            .shadow(true)
+            .visible(false);
+        if let Err(e) = builder.build() {
+            eprintln!("바탕화면 단어 창을 열 수 없음: {e}");
+        }
+    });
+}
+
+/// 옵션 "바탕화면 단어 창" — 이 컴퓨터 설정이다. 끄면 창을 없앤다.
+pub fn toggle(app: &AppHandle) {
+    let on = {
+        let mut s = lock(app);
+        s.settings.desk = !s.settings.desk;
+        save_settings(&s);
+        s.settings.desk
+    };
+    // 체크 메뉴는 누르면 스스로 뒤집힌다 — 실제 값으로 다시 맞춘다
+    if let Some(menu) = app.try_state::<DeskMenu>() {
+        let _ = menu.toggle.set_checked(on);
+    }
+    if on {
+        open(app);
+    } else if let Some(window) = app.get_webview_window(LABEL) {
+        // close()는 on_window_event가 막아 두었다 (사용자는 닫을 수 없다) → 이벤트 없이 없앤다
+        let _ = window.destroy();
+    }
+}
+
+/// 옵션 › 바탕화면 창 내용
+pub fn set_mode(app: &AppHandle, mode: &str) {
+    let mode = {
+        let mut s = lock(app);
+        s.settings.desk_mode = mode.to_string();
+        save_settings(&s);
+        s.settings.desk_mode().to_string()
+    };
+    // 체크 메뉴는 누를 때마다 스스로 뒤집히므로 고른 것만 체크되게 다시 맞춘다
+    if let Some(menu) = app.try_state::<DeskMenu>() {
+        let id = format!("desk-mode:{mode}");
+        for item in &menu.modes {
+            let _ = item.set_checked(item.id().as_ref() == id);
+        }
+    }
+    sync(app);
+}
+
+/// 잠금 안에서 할 일: 창이 켜져 있는데 단어가 없으면 하나 고르고, 현재 단어가 바뀌었으면 적어 둔 뒤 창에 보낼 내용을 만든다.
+fn prepare(s: &mut AppState) -> DeskPayload {
+    if s.settings.desk && s.current.is_none() {
+        s.advance();
+    }
+    if s.settings.current_word != s.current {
+        s.settings.current_word = s.current.clone();
+        save_settings(s);
+    }
+    DeskPayload { word: s.current_entry(), mode: s.settings.desk_mode().to_string() }
+}
+
+/// 현재 단어나 표시 내용이 바뀌었다 — 현재 단어를 적어 두고, 창이 켜져 있으면 새 내용을 보낸다.
+/// 바탕화면 창이 꺼져 있어도 부른다 (트레이 카드도 다시 켜면 같은 단어로 이어지게).
+pub fn sync(app: &AppHandle) {
+    let payload = {
+        let mut s = lock(app);
+        let payload = prepare(&mut s);
+        if !s.settings.desk {
+            return;
+        }
+        payload
+    };
+    let _ = app.emit_to(LABEL, "desk", payload);
+}
+
+/// 창이 처음 그릴 내용 — 창이 이벤트를 듣기 전에 나간 내용을 놓치지 않게 명령으로 한 번 읽는다.
+#[tauri::command]
+pub fn desk_word(app: AppHandle) -> DeskPayload {
+    prepare(&mut lock(&app))
+}
+
+/// 창을 클릭했다 — 외웠어요 + 다음 단어
+#[tauri::command]
+pub fn desk_memorize(app: AppHandle) {
+    {
+        let mut s = lock(&app);
+        // 다 외웠으면 할 일이 없다 (넘어가면 [◀ 이전]으로 돌아갈 단어를 잃는다)
+        if s.current.is_none() {
+            return;
+        }
+        if s.memorize_current() {
+            s.save();
+        }
+    }
+    progress_changed(&app);
+    // 바탕화면 창은 포커스를 뺏지 않으니 클릭 카드가 떠 있는 채일 수 있다 → 그 카드도 새 단어로 다시 그린다.
+    // click_visible로 가리지 않는다: 작은 창이 떠 있을 때도 참이라 숨은 클릭 카드를 띄워 버린다.
+    let click_shown = app
+        .get_webview_window(Card::Click.label())
+        .is_some_and(|w| w.is_visible().unwrap_or(false));
+    if click_shown {
+        present(&app, Card::Click); // present가 sync까지 부른다
+    } else {
+        sync(&app);
+    }
+}
+
+/// 끌기 시작 — 화면이 마우스를 붙잡고 있는 동안 `desk_drag_to`로 따라 옮긴다.
+/// Windows의 창 끌기(start_dragging)를 쓰지 않는 이유: 손을 뗀 것을 화면이 알 수 없어서 클릭과 끝을 가리기 어렵다.
+#[tauri::command]
+pub fn desk_drag_start(window: WebviewWindow) {
+    if let (Ok(pos), Ok(cursor)) = (window.outer_position(), window.cursor_position()) {
+        *drag_state(&window) = Some((pos, cursor));
+    }
+}
+
+/// 끄는 중 — 시작 위치 + 커서가 움직인 만큼. 커서는 Rust가 읽는다 (화면 배율을 따질 필요가 없다).
+#[tauri::command]
+pub fn desk_drag_to(window: WebviewWindow) {
+    let Some((pos, start)) = *drag_state(&window) else {
+        return;
+    };
+    if let Ok(cursor) = window.cursor_position() {
+        let x = pos.x + (cursor.x - start.x).round() as i32;
+        let y = pos.y + (cursor.y - start.y).round() as i32;
+        let _ = window.set_position(PhysicalPosition::new(x, y));
+    }
+}
+
+/// 끌기 끝 — 놓은 자리를 기준점(왼쪽 아래 모서리)으로 저장한다. 프로그램이 옮긴 것은 저장하지 않는다.
+#[tauri::command]
+pub fn desk_drag_end(window: WebviewWindow) {
+    *drag_state(&window) = None;
+    let (Ok(pos), Ok(size)) = (window.outer_position(), window.inner_size()) else {
+        return;
+    };
+    let mut s = lock(window.app_handle());
+    s.settings.desk_anchor = Some([pos.x, pos.y + size.height as i32]);
+    save_settings(&s);
+}
+
+fn work_area(monitor: &Monitor) -> Area {
+    let work = monitor.work_area();
+    Area {
+        x: work.position.x as f64,
+        y: work.position.y as f64,
+        w: work.size.width as f64,
+        h: work.size.height as f64,
+    }
+}
+
+/// 화면이 내용을 그릴 때마다 그 크기(논리 픽셀)를 알려 준다 — 기준점에서 위로 놓고, 숨겨져 있으면 보여 준다.
+#[tauri::command]
+pub fn fit_desk(window: WebviewWindow, width: f64, height: f64) {
+    // 끄는 도중 펼치기, 접기로 옛 기준점에 튀지 않게 (끌기가 끝나면 화면이 다시 부른다)
+    if drag_state(&window).is_some() {
+        return;
+    }
+    let app = window.app_handle();
+    let anchor = lock(app).settings.desk_anchor;
+    let Ok(monitors) = app.available_monitors() else {
+        return;
+    };
+    let areas: Vec<Area> = monitors.iter().map(work_area).collect();
+    // 저장된 기준점이 어느 화면 안에 있으면 그 화면, 아니면(처음이거나 모니터를 뺐으면) 주 모니터의 기본 위치.
+    // 아래 끝은 영역 밖이라 1픽셀 위를 본다.
+    let saved = anchor.and_then(|[x, y]| {
+        let (x, y) = (x as f64, y as f64);
+        let area = area_at(&areas, x, y - 1.0)?;
+        let i = areas.iter().position(|a| *a == area)?;
+        Some((monitors[i].clone(), area, (x, y)))
+    });
+    let (monitor, area, anchor) = match saved {
+        Some((monitor, area, anchor)) => (monitor, area, Some(anchor)),
+        None => {
+            let Some(monitor) = app.primary_monitor().ok().flatten().or_else(|| monitors.first().cloned()) else {
+                return;
+            };
+            let area = work_area(&monitor);
+            (monitor, area, None)
+        }
+    };
+    let scale = monitor.scale_factor();
+    let (w, h) = (width * scale, height * scale);
+    let anchor = anchor.unwrap_or_else(|| default_desk_anchor(area, w, GAP * scale));
+    let (x, y) = place_desk(anchor, w, h, area);
+    // 위치를 먼저 옮긴다 — 배율이 다른 모니터로 가면 창 크기가 다시 계산되므로 크기는 그다음에.
+    let _ = window.set_position(PhysicalPosition::new(x.round() as i32, y.round() as i32));
+    let _ = window.set_size(PhysicalSize::new(w.round() as u32, h.round() as u32));
+    if !window.is_visible().unwrap_or(true) {
+        let _ = window.show();
+    }
+}
