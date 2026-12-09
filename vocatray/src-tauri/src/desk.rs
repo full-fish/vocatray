@@ -15,7 +15,7 @@ use tauri::{
 };
 
 use super::{AppState, Card, lock, present, progress_changed};
-use crate::placement::{Area, area_at, default_desk_anchor, place_desk};
+use crate::placement::{Area, area_index, clamp_desk_anchor, default_desk_anchor, place_desk};
 use crate::store;
 use crate::wordbook::Word;
 
@@ -137,9 +137,8 @@ pub fn set_mode(app: &AppHandle, mode: &str) {
 }
 
 /// 잠금 안에서 할 일: 창이 켜져 있는데 단어가 없으면 하나 고르고, 현재 단어가 바뀌었으면 적어 둔 뒤 창에 보낼 내용을 만든다.
-/// 다 외워서 단어가 없을 때는 고르지 않는다 — advance가 [◀ 이전]으로 돌아갈 마지막 단어를 지워 버린다.
 pub(super) fn prepare(s: &mut AppState) -> DeskPayload {
-    if s.settings.desk && s.current.is_none() && !s.candidates().is_empty() {
+    if s.settings.desk && s.current.is_none() {
         s.advance();
     }
     if s.settings.current_word != s.current {
@@ -221,12 +220,16 @@ pub fn desk_drag_to(window: WebviewWindow) {
 #[tauri::command]
 pub fn desk_drag_end(window: WebviewWindow) {
     *drag_state(&window) = None;
-    // 기준점은 보이는 내용의 왼쪽 아래 모서리 (`frame_offset` 참고)
-    let (Ok(pos), Ok(size)) = (window.inner_position(), window.inner_size()) else {
+    // 기준점은 보이는 내용의 왼쪽 아래 모서리 (`frame_offset` 참고). 작업 표시줄 위나 화면 밖으로 조금 넘겨 놓았으면
+    // 그 화면의 작업 영역 안으로 당겨서 저장한다 — 바로 다음 맞춤이 그 자리로 옮긴다.
+    let (Ok(pos), Ok(size), Ok(Some(monitor))) = (window.inner_position(), window.inner_size(), window.current_monitor())
+    else {
         return;
     };
+    let anchor = (pos.x as f64, (pos.y + size.height as i32) as f64);
+    let (x, y) = clamp_desk_anchor(anchor, size.width as f64, size.height as f64, work_area(&monitor));
     let mut s = lock(window.app_handle());
-    s.settings.desk_anchor = Some([pos.x, pos.y + size.height as i32]);
+    s.settings.desk_anchor = Some([x.round() as i32, y.round() as i32]);
     save_settings(&s);
 }
 
@@ -238,6 +241,11 @@ fn frame_offset(window: &WebviewWindow) -> (i32, i32) {
         (Ok(outer), Ok(inner)) => (inner.x - outer.x, inner.y - outer.y),
         _ => (0, 0),
     }
+}
+
+fn screen_area(monitor: &Monitor) -> Area {
+    let (pos, size) = (monitor.position(), monitor.size());
+    Area { x: pos.x as f64, y: pos.y as f64, w: size.width as f64, h: size.height as f64 }
 }
 
 fn work_area(monitor: &Monitor) -> Area {
@@ -262,25 +270,25 @@ pub fn fit_desk(window: WebviewWindow, width: f64, height: f64) {
     let Ok(monitors) = app.available_monitors() else {
         return;
     };
-    let areas: Vec<Area> = monitors.iter().map(work_area).collect();
     // 저장된 기준점이 어느 화면 안에 있으면 그 화면, 아니면(처음이거나 모니터를 뺐으면) 주 모니터의 기본 위치.
+    // 작업 영역이 아니라 화면 전체로 찾는다 — 작업 표시줄을 옮기거나 키워도 기본 위치로 튀지 않고 안으로 밀리게.
     // 아래 끝은 영역 밖이라 1픽셀 위를 본다.
+    let screens: Vec<Area> = monitors.iter().map(screen_area).collect();
     let saved = anchor.and_then(|[x, y]| {
         let (x, y) = (x as f64, y as f64);
-        let area = area_at(&areas, x, y - 1.0)?;
-        let i = areas.iter().position(|a| *a == area)?;
-        Some((monitors[i].clone(), area, (x, y)))
+        let i = area_index(&screens, x, y - 1.0)?;
+        Some((monitors[i].clone(), (x, y)))
     });
-    let (monitor, area, anchor) = match saved {
-        Some((monitor, area, anchor)) => (monitor, area, Some(anchor)),
+    let (monitor, anchor) = match saved {
+        Some((monitor, anchor)) => (monitor, Some(anchor)),
         None => {
             let Some(monitor) = app.primary_monitor().ok().flatten().or_else(|| monitors.first().cloned()) else {
                 return;
             };
-            let area = work_area(&monitor);
-            (monitor, area, None)
+            (monitor, None)
         }
     };
+    let area = work_area(&monitor);
     let scale = monitor.scale_factor();
     let (w, h) = (width * scale, height * scale);
     let anchor = anchor.unwrap_or_else(|| default_desk_anchor(area, w, GAP * scale));

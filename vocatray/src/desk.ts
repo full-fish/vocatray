@@ -25,6 +25,7 @@ let armed = true; // 이번에 들어온 뒤로 새 단어가 오지 않았다 �
 let timer = 0;
 let press: { x: number; y: number } | null = null;
 let dragging = false;
+let dragStarted: Promise<unknown> = Promise.resolve();
 let memorizedAt = 0;
 
 // 숨긴 창에서는 타이머, 애니메이션 프레임이 멈출 수 있어서 기다리지 않고 바로 잰다 (main.ts와 같다)
@@ -72,10 +73,19 @@ root.addEventListener("mouseleave", () => {
 
 // 클릭과 끌기 — 누르는 동안 마우스를 붙잡아 창 밖으로 나가도 이벤트를 받는다.
 // 끌기는 Rust가 실제 커서를 읽어 창을 옮기고, 놓으면 그 자리를 저장한다.
+// 끝은 시작이 처리된 뒤에 보낸다 — 순서가 바뀌면 Rust가 계속 끄는 중으로 알고 크기를 안 맞춘다
 async function endDrag() {
   dragging = false;
+  await dragStarted;
   await invoke("desk_drag_end");
   fit();
+}
+
+// 손을 뗐다는 신호 없이 붙잡기가 풀렸다 (누른 채 다른 창으로 넘어감, 다른 버튼을 겹쳐 누름) — 클릭으로 치지 않고 끌기만 끝낸다.
+// 안 그러면 버튼을 누르지 않았는데도 창이 마우스를 따라온다.
+function release() {
+  press = null;
+  if (dragging) void endDrag();
 }
 
 body.addEventListener("pointerdown", (e) => {
@@ -87,9 +97,10 @@ body.addEventListener("pointerdown", (e) => {
 });
 body.addEventListener("pointermove", (e) => {
   if (!press) return;
+  if ((e.buttons & 1) === 0) return release();
   if (!dragging && Math.hypot(e.screenX - press.x, e.screenY - press.y) > DRAG_THRESHOLD) {
     dragging = true;
-    invoke("desk_drag_start");
+    dragStarted = invoke("desk_drag_start");
   }
   if (dragging) invoke("desk_drag_to");
 });
@@ -101,11 +112,8 @@ body.addEventListener("pointerup", (e) => {
   memorizedAt = Date.now();
   invoke("desk_memorize");
 });
-// 끄는 도중 붙잡기가 풀리면 거기서 끌기를 끝낸다 (안 그러면 Rust가 계속 끄는 중으로 알고 크기를 안 맞춘다)
-body.addEventListener("pointercancel", () => {
-  press = null;
-  if (dragging) void endDrag();
-});
+body.addEventListener("pointercancel", release);
+body.addEventListener("lostpointercapture", release);
 
 invoke<DeskPayload>("desk_word").then(render);
 listen<DeskPayload>("desk", ({ payload }) => render(payload));

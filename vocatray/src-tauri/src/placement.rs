@@ -39,9 +39,16 @@ pub fn default_desk_anchor(work: Area, w: f64, gap: f64) -> (f64, f64) {
     (work.x + work.w - w - gap, work.y + work.h - gap)
 }
 
-/// 점을 담은 첫 영역 — 저장된 자리가 아직 어느 화면 안에 있는지 (모니터를 뺐을 수 있다)
-pub fn area_at(areas: &[Area], x: f64, y: f64) -> Option<Area> {
-    areas.iter().copied().find(|a| a.contains(x, y))
+/// 놓은 자리(왼쪽 아래 모서리)를 작업 영역 안으로 당긴다 — 작업 표시줄 위나 화면 밖으로 조금 넘겨 놓아도
+/// 그 근처에 붙게 (`w`, `h`는 창 크기). 안쪽이면 그대로.
+pub fn clamp_desk_anchor(anchor: (f64, f64), w: f64, h: f64, work: Area) -> (f64, f64) {
+    let (x, y) = place_desk(anchor, w, h, work);
+    (x, y + h)
+}
+
+/// 점을 담은 첫 영역의 번호 — 저장된 자리가 아직 어느 화면 안에 있는지 (모니터를 뺐을 수 있다)
+pub fn area_index(areas: &[Area], x: f64, y: f64) -> Option<usize> {
+    areas.iter().position(|a| a.contains(x, y))
 }
 
 /// 카드가 작업 영역보다 커서 min > max가 돼도 패닉하지 않는 clamp (min 우선).
@@ -108,10 +115,17 @@ mod tests {
     }
 
     #[test]
-    fn area_at_finds_monitor_or_none_when_unplugged() {
-        let second = Area { x: 1920.0, y: 0.0, w: 1280.0, h: 984.0 };
-        assert_eq!(area_at(&[WORK, second], 2000.0, 500.0), Some(second));
-        assert_eq!(area_at(&[WORK], 2000.0, 500.0), None, "모니터를 빼서 어느 화면에도 없다");
+    fn area_index_finds_monitor_or_none_when_unplugged() {
+        let second = Area { x: 1920.0, y: 0.0, w: 1280.0, h: 1024.0 };
+        assert_eq!(area_index(&[WORK, second], 2000.0, 500.0), Some(1));
+        assert_eq!(area_index(&[WORK], 2000.0, 500.0), None, "모니터를 빼서 어느 화면에도 없다");
+    }
+
+    #[test]
+    fn dropped_desk_anchor_is_pulled_back_into_the_work_area() {
+        assert_eq!(clamp_desk_anchor((500.0, 1042.0), 100.0, 30.0, WORK), (500.0, 1032.0), "작업 표시줄 위로 10px 내려놓았다");
+        assert_eq!(clamp_desk_anchor((-20.0, 600.0), 100.0, 30.0, WORK), (0.0, 600.0), "왼쪽 끝을 20px 넘겼다");
+        assert_eq!(clamp_desk_anchor((500.0, 600.0), 100.0, 30.0, WORK), (500.0, 600.0), "안쪽이면 그대로");
     }
 
     #[test]

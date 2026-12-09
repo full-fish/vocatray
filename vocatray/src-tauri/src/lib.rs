@@ -154,6 +154,10 @@ impl AppState {
 
     fn advance(&mut self) {
         let candidates = self.candidates();
+        // 다 외워서 보여 줄 단어가 없으면 그대로 둔다 — [◀ 이전]으로 돌아갈 마지막 단어를 지우지 않게
+        if self.current.is_none() && candidates.is_empty() {
+            return;
+        }
         self.previous = self.current.take();
         self.current = match self.upcoming.take() {
             Some(key) if candidates.contains(&key) => Some(key),
@@ -1178,6 +1182,18 @@ mod tests {
         assert_eq!(s.current, None, "그사이 외운 단어면 새로 고른다");
         s.restore_current(Some("zzz".into()));
         assert_eq!(s.current, None, "다른 단어장 단어면 새로 고른다");
+    }
+
+    #[test]
+    fn advancing_a_finished_book_keeps_back_to_the_last_word() {
+        let mut s = state(&["a"]);
+        s.advance();
+        s.memorize_current(); // 바탕화면 창에서 마지막 단어를 외웠다
+        assert_eq!(s.previous.as_deref(), Some("a"));
+        s.advance(); // 트레이 호버, 클릭은 단어가 없으면 advance부터 한다
+        assert_eq!(s.current, None);
+        assert_eq!(s.previous.as_deref(), Some("a"), "[◀ 이전]으로 돌아갈 단어가 남아 있어야 한다");
+        assert!(s.payload(Card::Click).has_previous);
     }
 
     #[test]
