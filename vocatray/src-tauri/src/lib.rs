@@ -1181,6 +1181,22 @@ mod tests {
     }
 
     #[test]
+    fn desk_does_not_skip_past_a_finished_book() {
+        let dir = std::env::temp_dir().join(format!("vocatray-test-{:016x}", fastrand::u64(..)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = state(&["a"]);
+        s.data_dir = dir.clone(); // prepare가 현재 단어를 settings.json에 적는다
+        s.settings.desk = true;
+        desk::prepare(&mut s);
+        assert_eq!(s.current.as_deref(), Some("a"), "창이 켜져 있으면 단어를 고른다");
+        s.memorize_current(); // 마지막 단어를 외웠다
+        desk::prepare(&mut s);
+        assert_eq!(s.current, None);
+        assert_eq!(s.previous.as_deref(), Some("a"), "[◀ 이전]으로 돌아갈 단어가 남아 있어야 한다");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn changing_book_forgets_previous_word() {
         let mut s = state(&["a", "b"]);
         s.advance();

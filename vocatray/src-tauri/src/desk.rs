@@ -69,7 +69,10 @@ pub fn menu_items(app: &AppHandle, on: bool, mode: &str) -> tauri::Result<(Check
     Ok((toggle, submenu.build()?))
 }
 
-/// 창을 만든다 (처음엔 숨김 — 화면이 내용을 그린 뒤 `fit_desk`가 보여 준다). 이미 있으면 그대로.
+/// 창을 만든다. 이미 있으면 그대로.
+/// 숨겨 두었다가 `show()`로 보이면 그때 창이 활성화돼 쓰던 프로그램의 포커스를 가져간다 (tao가 만든 뒤의 show는 SW_SHOW).
+/// 그래서 처음부터 보이는 채로, 포커스 없이 만든다 (SW_SHOWNOACTIVATE). 다만 내용을 그리기 전의 빈 창이 비치지 않게
+/// 화면 밖에 만들어 두고, 화면이 내용을 그린 뒤 `fit_desk`가 제자리로 옮긴다.
 pub fn open(app: &AppHandle) {
     if app.get_webview_window(LABEL).is_some() {
         return;
@@ -80,6 +83,7 @@ pub fn open(app: &AppHandle) {
         let builder = WebviewWindowBuilder::new(&app, LABEL, WebviewUrl::App("desk.html".into()))
             .title("VocaTray · 바탕화면 단어")
             .inner_size(120.0, 30.0)
+            .position(-32000.0, -32000.0)
             .decorations(false)
             .always_on_top(true)
             .skip_taskbar(true)
@@ -87,7 +91,7 @@ pub fn open(app: &AppHandle) {
             .focusable(false)
             .focused(false)
             .shadow(true)
-            .visible(false);
+            .visible(true);
         if let Err(e) = builder.build() {
             eprintln!("바탕화면 단어 창을 열 수 없음: {e}");
         }
@@ -133,8 +137,9 @@ pub fn set_mode(app: &AppHandle, mode: &str) {
 }
 
 /// 잠금 안에서 할 일: 창이 켜져 있는데 단어가 없으면 하나 고르고, 현재 단어가 바뀌었으면 적어 둔 뒤 창에 보낼 내용을 만든다.
-fn prepare(s: &mut AppState) -> DeskPayload {
-    if s.settings.desk && s.current.is_none() {
+/// 다 외워서 단어가 없을 때는 고르지 않는다 — advance가 [◀ 이전]으로 돌아갈 마지막 단어를 지워 버린다.
+pub(super) fn prepare(s: &mut AppState) -> DeskPayload {
+    if s.settings.desk && s.current.is_none() && !s.candidates().is_empty() {
         s.advance();
     }
     if s.settings.current_word != s.current {
@@ -216,12 +221,23 @@ pub fn desk_drag_to(window: WebviewWindow) {
 #[tauri::command]
 pub fn desk_drag_end(window: WebviewWindow) {
     *drag_state(&window) = None;
-    let (Ok(pos), Ok(size)) = (window.outer_position(), window.inner_size()) else {
+    // 기준점은 보이는 내용의 왼쪽 아래 모서리 (`frame_offset` 참고)
+    let (Ok(pos), Ok(size)) = (window.inner_position(), window.inner_size()) else {
         return;
     };
     let mut s = lock(window.app_handle());
     s.settings.desk_anchor = Some([pos.x, pos.y + size.height as i32]);
     save_settings(&s);
+}
+
+/// 보이는 내용이 창 바깥 위치에서 떨어진 만큼 (물리 픽셀). 테두리 없는 창도 그림자를 위한 보이지 않는 테두리가 있어서
+/// Windows에서는 왼쪽 8, 위 1픽셀쯤 된다. 자리 계산은 보이는 내용 기준으로 하고, 옮길 때만 이 차이를 뺀다
+/// (안 그러면 기본 위치에서 화면 오른쪽 끝을 넘는다).
+fn frame_offset(window: &WebviewWindow) -> (i32, i32) {
+    match (window.outer_position(), window.inner_position()) {
+        (Ok(outer), Ok(inner)) => (inner.x - outer.x, inner.y - outer.y),
+        _ => (0, 0),
+    }
 }
 
 fn work_area(monitor: &Monitor) -> Area {
@@ -234,7 +250,7 @@ fn work_area(monitor: &Monitor) -> Area {
     }
 }
 
-/// 화면이 내용을 그릴 때마다 그 크기(논리 픽셀)를 알려 준다 — 기준점에서 위로 놓고, 숨겨져 있으면 보여 준다.
+/// 화면이 내용을 그릴 때마다 그 크기(논리 픽셀)를 알려 준다 — 기준점에서 위로 놓는다 (처음엔 화면 밖에서 제자리로).
 #[tauri::command]
 pub fn fit_desk(window: WebviewWindow, width: f64, height: f64) {
     // 끄는 도중 펼치기, 접기로 옛 기준점에 튀지 않게 (끌기가 끝나면 화면이 다시 부른다)
@@ -270,9 +286,8 @@ pub fn fit_desk(window: WebviewWindow, width: f64, height: f64) {
     let anchor = anchor.unwrap_or_else(|| default_desk_anchor(area, w, GAP * scale));
     let (x, y) = place_desk(anchor, w, h, area);
     // 위치를 먼저 옮긴다 — 배율이 다른 모니터로 가면 창 크기가 다시 계산되므로 크기는 그다음에.
-    let _ = window.set_position(PhysicalPosition::new(x.round() as i32, y.round() as i32));
+    // set_position은 바깥 위치라서 보이는 내용과 테두리 차이만큼 빼고 옮긴다 (`frame_offset`).
+    let (dx, dy) = frame_offset(&window);
+    let _ = window.set_position(PhysicalPosition::new(x.round() as i32 - dx, y.round() as i32 - dy));
     let _ = window.set_size(PhysicalSize::new(w.round() as u32, h.round() as u32));
-    if !window.is_visible().unwrap_or(true) {
-        let _ = window.show();
-    }
 }
