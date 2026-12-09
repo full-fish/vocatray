@@ -175,14 +175,37 @@ impl AppState {
         self.upcoming = None;
     }
 
+    /// [외웠어요] — 지금 단어를 외움으로 기록하고 다음 단어로. 기록했으면 `true` (저장은 부르는 쪽이 한다).
+    /// [◀ 이전]으로 돌아온 이미 외운 단어는 기록을 다시 쓰지 않고 넘어가기만 한다.
+    fn memorize_current(&mut self) -> bool {
+        let recorded = match self.current.clone() {
+            Some(key) if !self.progress.is_memorized(&key) => {
+                self.progress.set_memorized(&key, true, store::now());
+                true
+            }
+            _ => false,
+        };
+        self.advance();
+        recorded
+    }
+
+    /// 다시 켰을 때 — 저장된 현재 단어가 지금 단어장의 안 외운 단어면 그 단어로 시작한다.
+    fn restore_current(&mut self, key: Option<String>) {
+        if let Some(key) = key.filter(|key| self.candidates().contains(key)) {
+            self.current = Some(key);
+        }
+    }
+
+    /// 현재 단어 (지금 단어장에서 찾은 것)
+    fn current_entry(&self) -> Option<Word> {
+        let key = self.current.as_ref()?;
+        self.book().words.iter().find(|w| &w.key() == key).cloned()
+    }
+
     fn payload(&mut self, card: Card) -> CardPayload {
         self.seq += 1;
+        let word = self.current_entry();
         let book = self.book();
-        let word = self
-            .current
-            .as_ref()
-            .and_then(|key| book.words.iter().find(|w| &w.key() == key))
-            .cloned();
         CardPayload {
             card,
             seq: self.seq,
@@ -407,11 +430,9 @@ fn card_ready(app: AppHandle, card: Card, seq: u64, height: f64) {
 fn memorize(app: AppHandle) {
     {
         let mut s = lock(&app);
-        if let Some(key) = s.current.clone() {
-            s.progress.set_memorized(&key, true, store::now());
+        if s.memorize_current() {
             s.save();
         }
-        s.advance();
     }
     progress_changed(&app);
     present(&app, Card::Click);
@@ -970,10 +991,12 @@ pub fn run() {
             std::fs::create_dir_all(&data_dir)?;
             let device = store::load_or_create_device(&data_dir)?;
             let progress = store::load_progress(&data_dir, &device.device_id)?;
-            app.manage(Mutex::new(AppState {
+            let settings = store::load_settings(&data_dir);
+            let saved_word = settings.current_word.clone();
+            let mut state = AppState {
                 books: wordbook::bundled()?,
                 data_dir: data_dir.clone(),
-                settings: store::load_settings(&data_dir),
+                settings,
                 progress,
                 picker: Picker::new(),
                 current: None,
@@ -986,7 +1009,9 @@ pub fn run() {
                 seq: 0,
                 click_visible: false,
                 click_hidden_at: None,
-            }));
+            };
+            state.restore_current(saved_word);
+            app.manage(Mutex::new(state));
             // 카드 창(hover, click)은 AppState를 넣은 뒤에 만든다 (tauri.conf.json에서 create: false).
             // 먼저 만들면 페이지의 theme 호출이나 창 이벤트가 setup보다 먼저 와서 lock()이 패닉한다 — 켜자마자 꺼졌다.
             for config in &app.config().app.windows {
@@ -1038,8 +1063,7 @@ mod tests {
     /// [외웠어요] — 지금 단어를 외우고 다음 단어로
     fn memorize(s: &mut AppState) -> String {
         let key = s.current.clone().unwrap();
-        s.progress.set_memorized(&key, true, store::now());
-        s.advance();
+        s.memorize_current();
         key
     }
 
@@ -1092,6 +1116,37 @@ mod tests {
         assert_eq!(keys(false), ["a"], "외운 단어 중 진짜 외운 b는 빠진다");
         assert_eq!(keys(true), ["a", "c"], "안 외운 c도 나온다");
         assert!(s.quiz_candidates(Some("없는 단어장"), false).len() == 1, "없는 단어장이면 모든 단어장");
+    }
+
+    #[test]
+    fn memorize_current_moves_on_like_the_card_and_keeps_back_working() {
+        let mut s = state(&["a", "b", "c"]);
+        s.advance();
+        let first = s.current.clone().unwrap();
+        assert!(s.memorize_current());
+        assert!(s.progress.is_memorized(&first));
+        assert_eq!(s.previous.as_deref(), Some(first.as_str()));
+        assert_ne!(s.current.as_deref(), Some(first.as_str()));
+
+        s.back(); // 트레이 카드 ◀ — 이미 외운 단어로 돌아왔다
+        let at = s.progress.words[&first].at.clone();
+        assert!(!s.memorize_current(), "이미 외운 단어는 기록을 다시 쓰지 않는다");
+        assert_eq!(s.progress.words[&first].at, at);
+        assert_ne!(s.current.as_deref(), Some(first.as_str()), "다음 단어로 넘어간다");
+    }
+
+    #[test]
+    fn restores_saved_word_only_while_it_is_still_a_candidate() {
+        let mut s = state(&["a", "b"]);
+        s.restore_current(Some("b".into()));
+        assert_eq!(s.current.as_deref(), Some("b"));
+
+        let mut s = state(&["a", "b"]);
+        s.progress.set_memorized("b", true, store::now());
+        s.restore_current(Some("b".into()));
+        assert_eq!(s.current, None, "그사이 외운 단어면 새로 고른다");
+        s.restore_current(Some("zzz".into()));
+        assert_eq!(s.current, None, "다른 단어장 단어면 새로 고른다");
     }
 
     #[test]
