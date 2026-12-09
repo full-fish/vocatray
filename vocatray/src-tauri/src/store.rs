@@ -232,6 +232,25 @@ pub struct Settings {
     pub popup_windows: bool,
     /// 화면 테마 — styles.css의 `data-theme` 값. 빈 문자열은 기본 (시스템 밝기를 따라감)
     pub theme: String,
+    /// 바탕화면 단어 창을 띄운다
+    pub desk: bool,
+    /// 바탕화면 창의 접힌 모습 — "word", "meaning", "all". 읽을 때는 `desk_mode()`를 쓴다.
+    /// enum이 아니라 문자열인 이유: 모르는 값 하나 때문에 파일 전체를 못 읽으면 테마까지 기본값이 된다 (`theme`과 같다).
+    pub desk_mode: String,
+    /// 바탕화면 창의 왼쪽 아래 모서리 (물리 픽셀). 없으면 기본 위치
+    pub desk_anchor: Option<[i32; 2]>,
+    /// 현재 단어의 키 — 다시 켜도 같은 단어로 이어 보이게 (이 컴퓨터만, 동기화하지 않는다)
+    pub current_word: Option<String>,
+}
+
+impl Settings {
+    /// 바탕화면 창의 접힌 모습. 비었거나 모르는 값은 "meaning" (단어와 뜻)
+    pub fn desk_mode(&self) -> &str {
+        match self.desk_mode.as_str() {
+            mode @ ("word" | "all") => mode,
+            _ => "meaning",
+        }
+    }
 }
 
 /// 없거나 깨져 있으면 기본값 (설정 파일 하나 때문에 앱이 안 켜지면 안 되므로).
@@ -327,14 +346,43 @@ mod tests {
     fn settings_are_saved_and_broken_file_falls_back_to_default() {
         let dir = TempDir::new();
         assert_eq!(load_settings(&dir.0), Settings::default());
-        let settings = Settings { popup_windows: true, theme: "cream".into() };
+        let settings = Settings { popup_windows: true, theme: "cream".into(), ..Default::default() };
         save_settings(&dir.0, &settings).unwrap();
         assert_eq!(load_settings(&dir.0), settings);
         fs::write(dir.0.join("settings.json"), "{ 깨짐").unwrap();
         assert_eq!(load_settings(&dir.0), Settings::default());
         // 테마가 없던 0.1.14 이전 파일 — 작은 창 설정은 그대로, 테마는 기본
         fs::write(dir.0.join("settings.json"), r#"{ "popupWindows": true }"#).unwrap();
-        assert_eq!(load_settings(&dir.0), Settings { popup_windows: true, theme: String::new() });
+        assert_eq!(load_settings(&dir.0), Settings { popup_windows: true, theme: String::new(), ..Default::default() });
+    }
+
+    #[test]
+    fn desk_settings_default_for_old_file_and_round_trip() {
+        let dir = TempDir::new();
+        fs::write(dir.0.join("settings.json"), r#"{ "popupWindows": true, "theme": "night" }"#).unwrap();
+        let old = load_settings(&dir.0);
+        assert!(!old.desk);
+        assert_eq!(old.desk_mode(), "meaning");
+        assert_eq!(old.desk_anchor, None);
+        assert_eq!(old.current_word, None);
+        let s = Settings {
+            desk: true,
+            desk_mode: "word".into(),
+            desk_anchor: Some([100, 900]),
+            current_word: Some("apple".into()),
+            ..old
+        };
+        save_settings(&dir.0, &s).unwrap();
+        assert_eq!(load_settings(&dir.0), s);
+    }
+
+    #[test]
+    fn unknown_desk_mode_reads_as_meaning_and_keeps_other_settings() {
+        let dir = TempDir::new();
+        fs::write(dir.0.join("settings.json"), r#"{ "theme": "cream", "deskMode": "huge" }"#).unwrap();
+        let s = load_settings(&dir.0);
+        assert_eq!(s.theme, "cream");
+        assert_eq!(s.desk_mode(), "meaning");
     }
 
     #[test]
