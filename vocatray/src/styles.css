@@ -264,3 +264,45 @@ body[data-mode="hover"] .speak {
   font-size: 10px;
   text-align: right;
 }
+
+/* 바탕화면 단어 창 (desk.html) — 카드보다 훨씬 작게. 창 크기는 이 상자의 크기에 맞춰진다 (desk.ts → fit_desk).
+   max-content라서 창이 지금 좁아도 내용 본래의 폭을 잰다 */
+#desk {
+  width: max-content;
+  max-width: 200px;
+  padding: 4px 8px;
+}
+
+#desk #word {
+  font-size: 14px;
+}
+
+#desk #phonetic,
+#desk .pos,
+#desk .sense .phon,
+#desk .example .ko {
+  font-size: 10px;
+}
+
+#desk .sense {
+  font-size: 11.5px;
+}
+
+#desk .example {
+  margin-top: 3px;
+  padding-top: 2px;
+  font-size: 11px;
+}
+
+#desk #done {
+  margin: 0;
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+/* 접힌 모습 — 옵션 › 바탕화면 창 내용. 마우스를 올려 두면 data-expanded가 붙어 다 보인다
+   (카드의 data-mode와 헷갈리지 않게 data-show를 쓴다) */
+body[data-show="word"]:not([data-expanded]) :is(#senses, #examples),
+body[data-show="meaning"]:not([data-expanded]) #examples {
+  display: none;
+}
