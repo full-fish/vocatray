@@ -26,6 +26,24 @@ pub fn place_card(icon: Area, card_w: f64, card_h: f64, work: Area, gap: f64) ->
     (x, y)
 }
 
+/// 바탕화면 창 — 왼쪽 아래 모서리(`anchor`)에서 위로 `h`만큼 놓는다. 펼치고 접어도 바닥선이 그대로다.
+/// 작업 영역을 넘으면 안으로 민다 (위로 넘치면 내려 그린다).
+pub fn place_desk(anchor: (f64, f64), w: f64, h: f64, work: Area) -> (f64, f64) {
+    let x = clamp(anchor.0, work.x, work.x + work.w - w);
+    let y = clamp(anchor.1 - h, work.y, work.y + work.h - h);
+    (x, y)
+}
+
+/// 바탕화면 창의 처음 자리 — 작업 영역 오른쪽 아래에서 `gap`만큼 안쪽 (`w`는 창 폭)
+pub fn default_desk_anchor(work: Area, w: f64, gap: f64) -> (f64, f64) {
+    (work.x + work.w - w - gap, work.y + work.h - gap)
+}
+
+/// 점을 담은 첫 영역 — 저장된 자리가 아직 어느 화면 안에 있는지 (모니터를 뺐을 수 있다)
+pub fn area_at(areas: &[Area], x: f64, y: f64) -> Option<Area> {
+    areas.iter().copied().find(|a| a.contains(x, y))
+}
+
 /// 카드가 작업 영역보다 커서 min > max가 돼도 패닉하지 않는 clamp (min 우선).
 fn clamp(v: f64, min: f64, max: f64) -> f64 {
     v.min(max).max(min)
@@ -70,6 +88,30 @@ mod tests {
         let icon = Area { x: 1200.0, y: 0.0, w: 24.0, h: 24.0 };
         let (_, y) = place_card(icon, 340.0, 200.0, work, 8.0);
         assert_eq!(y, 24.0 + 8.0);
+    }
+
+    #[test]
+    fn desk_grows_upward_from_its_bottom_left_corner() {
+        assert_eq!(place_desk((1600.0, 1000.0), 240.0, 100.0, WORK), (1600.0, 900.0));
+        assert_eq!(place_desk((1600.0, 1000.0), 240.0, 300.0, WORK), (1600.0, 700.0), "바닥선은 그대로");
+    }
+
+    #[test]
+    fn desk_is_pushed_inside_the_work_area() {
+        assert_eq!(place_desk((100.0, 150.0), 240.0, 300.0, WORK), (100.0, 0.0), "위로 넘치면 내려 그린다");
+        assert_eq!(place_desk((1800.0, 1000.0), 240.0, 100.0, WORK).0, 1920.0 - 240.0, "오른쪽으로 넘치면 왼쪽으로");
+    }
+
+    #[test]
+    fn default_desk_anchor_is_bottom_right_with_gap() {
+        assert_eq!(default_desk_anchor(WORK, 240.0, 6.0), (1920.0 - 240.0 - 6.0, 1032.0 - 6.0));
+    }
+
+    #[test]
+    fn area_at_finds_monitor_or_none_when_unplugged() {
+        let second = Area { x: 1920.0, y: 0.0, w: 1280.0, h: 984.0 };
+        assert_eq!(area_at(&[WORK, second], 2000.0, 500.0), Some(second));
+        assert_eq!(area_at(&[WORK], 2000.0, 500.0), None, "모니터를 빼서 어느 화면에도 없다");
     }
 
     #[test]
