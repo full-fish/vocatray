@@ -17,7 +17,7 @@
 
 ## Global Constraints
 
-- 창 폭 240 논리 픽셀, 펼치기는 0.3초 머문 뒤, 외웠어요 뒤 클릭 무시 0.5초, 끌기 시작 4px, 기본 위치 여백 6 논리 픽셀
+- 창 크기는 내용에 맞추고 폭은 최대 200 논리 픽셀 (사용자 요청 "훨씬 작게"), 펼치기는 0.3초 머문 뒤, 외웠어요 뒤 클릭 무시 0.5초, 끌기 시작 4px, 기본 위치 여백 6 논리 픽셀
 - 메뉴 문구: 옵션 › "바탕화면 단어 창" (체크), 옵션 › "바탕화면 창 내용" ▸ "단어만", "단어와 뜻", "단어, 뜻, 예문"
 - 다 외웠을 때 문구: "이 단어장을 다 외웠어요 🎉"
 - 설정과 현재 단어는 `settings.json`(이 컴퓨터)에만 둔다. 동기화하는 `progress.*.json`에는 아무것도 더하지 않는다
@@ -302,16 +302,16 @@ git commit -m "feat: 외웠어요 처리를 AppState로 모으고, 저장된 현
   - 이벤트 `"desk"` (창 `desk`에만, `emit_to`), 내용 `DeskPayload { word: Option<Word>, mode: String }` — `mode`는 `Settings::desk_mode()` 값
   - 명령 `desk_word() -> DeskPayload` (창이 처음 읽을 때. `current`가 비면 고른다)
   - 명령 `desk_memorize()` — 외웠어요 + 다음 단어
-  - 명령 `desk_drag()` — `window.start_dragging()`
-  - 명령 `fit_desk(height: f64)` — 논리 픽셀 높이로 크기와 위치를 맞추고, 숨겨져 있으면 보인다 (포커스는 주지 않는다)
+  - 명령 `desk_drag_start()`, `desk_drag_to()`, `desk_drag_end()` — 끌기 시작, 이동, 끝 (Task 1에서 확인한 방식)
+  - 명령 `fit_desk(width: f64, height: f64)` — 논리 픽셀 크기로 창 크기와 위치를 맞추고, 숨겨져 있으면 보인다. 끄는 중에는 무시한다
   - `generate_handler!`에는 `desk::desk_word` 식으로 모듈 경로를 붙여 넣는다
 
 - [ ] **Step 1: `desk.rs`의 상수와 창 열고 닫기**
 
-- `const LABEL: &str = "desk"`, `const WIDTH: f64 = 240.0`, `const GAP: f64 = 6.0`, `const SAVE_DELAY: Duration = 500ms`
+- `const LABEL: &str = "desk"`, `const GAP: f64 = 6.0`
 - `const MODES: [(&str, &str); 3] = [("word", "단어만"), ("meaning", "단어와 뜻"), ("all", "단어, 뜻, 예문")]`
 - `pub fn open(app: &AppHandle)` — 다른 스레드에서 `WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App("desk.html".into()))`.
-  `.inner_size(WIDTH, 60.0)`, `.decorations(false)`, `.always_on_top(true)`, `.skip_taskbar(true)`, `.resizable(false)`, `.focusable(false)`,
+  `.inner_size(120.0, 30.0)`, `.decorations(false)`, `.always_on_top(true)`, `.skip_taskbar(true)`, `.resizable(false)`, `.focusable(false)`,
   `.shadow(true)`, `.visible(false)`. 이미 있으면 아무것도 안 한다. (이유 주석: 메뉴 이벤트에서 바로 만들면 WebView2가 멈출 수 있다, `open_window`와 같음)
 - `pub fn toggle(app)` — `settings.desk`를 뒤집어 저장한다. 메뉴 체크를 실제 값으로 다시 맞춘다. 켜면 `open`, 끄면 창을 `destroy()`한다
   (`close()`는 `CloseRequested`를 막아 둬서 안 닫힌다).
@@ -346,7 +346,7 @@ let _ = app.emit_to(LABEL, "desk", payload);
 - `merge_remote`에서 단어장이 바뀌었을 때
 - `set_mode`
 
-- [ ] **Step 3: 명령 넷**
+- [ ] **Step 3: 명령**
 
 - `desk_word(app) -> DeskPayload`: `sync`와 같은 잠금 안 처리를 하고 내용을 돌려준다. 공통 부분은 `sync`와 함께 쓰는 비공개 함수로 뺀다.
 - `desk_memorize(app)`:
@@ -355,34 +355,32 @@ let _ = app.emit_to(LABEL, "desk", payload);
   3. 클릭 카드 창(`"click"`)이 `is_visible()`이면 `present(&app, Card::Click)`로 다시 그린다 (`present`가 `sync`까지 부른다). 아니면 `sync(&app)`만 부른다.
 
   `click_visible`로 판단하지 않는 이유를 주석에 적는다: 작은 창이 떠 있을 때도 참이라, 숨은 클릭 카드를 띄워 버린다.
-- `desk_drag(window: WebviewWindow)`: `let _ = window.start_dragging();`
-- `fit_desk(window: WebviewWindow, height: f64)`:
+- `fit_desk(window: WebviewWindow, width: f64, height: f64)`:
+  0. 끄는 중(`DeskDrag`가 `Some`)이면 아무것도 안 한다 (끄는 도중 펼치기, 접기로 옛 기준점으로 튀지 않게).
   1. 모니터 작업 영역들을 `Area`로 모은다 (`app.available_monitors()`, 각 `work_area()`).
-  2. `settings.desk_anchor`가 `area_at(&areas, x, y - 1.0)`에 걸리면 그 모니터와 기준점을 쓴다. 아니면 주 모니터와 `default_desk_anchor(work, WIDTH * scale, GAP * scale)`를 쓴다.
+  2. `settings.desk_anchor`가 `area_at(&areas, x, y - 1.0)`에 걸리면 그 모니터와 기준점을 쓴다. 아니면 주 모니터와 `default_desk_anchor(work, width * scale, GAP * scale)`를 쓴다.
      `y - 1.0`인 이유: 영역의 아래 끝은 바깥이다.
-  3. `place_desk(anchor, WIDTH * scale, height * scale, work)`로 자리를 구한다.
-  4. 그 자리를 `DeskPlacement`의 `placed`에 적은 뒤 `set_position`, `set_size`를 부르고, 안 보이면 `show()`한다.
+  3. `place_desk(anchor, width * scale, height * scale, work)`로 자리를 구한다.
+  4. `set_position`, `set_size`를 부르고, 안 보이면 `show()`한다.
 
-- [ ] **Step 4: 사용자가 옮긴 자리 기억하기**
+- [ ] **Step 4: 끌기와 옮긴 자리 기억하기**
 
-`struct DeskPlacement(Mutex<Placed>)`를 `manage`한다. `Placed { placed: Option<(i32, i32)>, moves: u64 }`.
-`pub fn on_moved(window: &Window, pos: PhysicalPosition<i32>)`:
-1. 창이 아직 안 보이거나(`!window.is_visible()`) 위치가 `placed`와 같으면 프로그램이 옮긴 것이라 무시한다.
-   창을 처음 만들 때 생기는 이동이 사용자 이동으로 저장되지 않게 하려는 것이다.
-2. 아니면 기준점을 `[pos.x, pos.y + 창 높이]`로 바꾼다. 높이는 `fit_desk`가 `set_size`로 준 값과 같은 기준(`inner_size`)이다. 메모리의 `settings.desk_anchor`만 바꾼다.
-3. `moves`를 1 올리고, 스레드에서 `SAVE_DELAY`만큼 기다린다. 그사이 `moves`가 그대로면 `save_settings`한다 (끄는 동안 파일을 계속 쓰지 않게).
+`struct DeskDrag(Mutex<Option<(PhysicalPosition<i32>, PhysicalPosition<f64>)>>)`를 `manage`한다 (끌기 시작 때 창 위치와 커서 위치).
+- `desk_drag_start(window)`: `outer_position()`과 `cursor_position()`을 적는다.
+- `desk_drag_to(window)`: 적어 둔 창 위치 + (지금 커서 − 적어 둔 커서)로 `set_position`. 커서는 화면이 보낸 값 대신 Rust가 읽는다 (배율 변환이 필요 없다).
+- `desk_drag_end(window)`: 기준점을 `[x, y + inner_size().height]`로 정해 `settings.desk_anchor`에 넣고 `save_settings`한다. `DeskDrag`를 비운다.
+- 이 방식이라 `WindowEvent::Moved`는 보지 않는다. 프로그램이 옮긴 것과 사용자가 옮긴 것을 가릴 필요가 없다.
 
 - [ ] **Step 5: `lib.rs`에 잇기**
 
 - `on_window_event`:
   - `CloseRequested`를 막는 창 목록에 `"desk"`를 더한다.
-  - `WindowEvent::Moved(pos)`이고 라벨이 `"desk"`면 `desk::on_moved`.
 - `on_menu_event`:
   - `"desk" => return desk::toggle(app)`
   - `if let Some(mode) = id.strip_prefix("desk-mode:") { return desk::set_mode(app, mode); }`
 - `build_tray`: 옵션 하위 메뉴의 "창을 트레이 위에 작게 열기" 다음에 "바탕화면 단어 창"(id `desk`)과
   "바탕화면 창 내용" 하위 메뉴(id `desk-mode:word|meaning|all`)를 넣는다. 체크는 `settings.desk`, `settings.desk_mode()`를 따른다.
-- `setup`: 카드 창을 만든 뒤 `if settings.desk { desk::open(app.handle()) }`. `DeskPlacement`도 `manage`한다.
+- `setup`: 카드 창을 만든 뒤 `if settings.desk { desk::open(app.handle()) }`. `DeskDrag`도 `manage`한다.
 
 - [ ] **Step 6: 빌드와 시험**
 
@@ -404,7 +402,7 @@ git commit -m "feat: 바탕화면 단어 창 — 창, 옵션 메뉴, 외웠어�
 - Modify: `src/styles.css` (끝에 바탕화면 창 부분), `vite.config.ts` (`input`에 `"desk.html"`, 주석의 "페이지가 넷" → "다섯")
 
 **Interfaces:**
-- Consumes: Task 5의 이벤트 `desk`와 명령 `desk_word`, `desk_memorize`, `desk_drag`, `fit_desk`. `word.ts`의 `$`, `renderWord`, `Word`
+- Consumes: Task 5의 이벤트 `desk`와 명령 `desk_word`, `desk_memorize`, `desk_drag_start`, `desk_drag_to`, `desk_drag_end`, `fit_desk`. `word.ts`의 `$`, `renderWord`, `Word`
 - Produces: 없음 (마지막 화면)
 
 - [ ] **Step 1: `desk.html`**
@@ -416,7 +414,8 @@ git commit -m "feat: 바탕화면 단어 창 — 창, 옵션 메뉴, 외웠어�
 
 - [ ] **Step 2: CSS** (`styles.css` 끝)
 
-- `#desk`는 `#card`와 같은 여백. 단어는 카드보다 조금 크게 (18px).
+- `#desk`는 카드보다 훨씬 작게: `width: max-content; max-width: 200px`, 여백 4px 8px, 단어 14px, 뜻 11.5px, 예문 11px.
+  `max-content`라서 창이 지금 좁아도 내용 본래 폭을 잰다.
 - 접힌 상태 숨기기:
   - `body[data-show="word"]:not([data-expanded]) :is(#senses, #examples)` → `display: none`
   - `body[data-show="meaning"]:not([data-expanded]) #examples` → `display: none`
@@ -430,7 +429,7 @@ git commit -m "feat: 바탕화면 단어 창 — 창, 옵션 메뉴, 외웠어�
   - `body.dataset.show = p.mode`
   - `#entry`, `#done`의 `hidden`을 맞추고, 단어가 있으면 `renderWord`
   - 단어(`p.word?.word ?? null`)가 지난번과 다르면 새 단어로 본다: 접고, 펼치기 타이머를 끄고, `armed = !inside`
-- 내용이나 펼침이 바뀔 때마다 `fit()`: `#desk`의 높이를 재서 `invoke("fit_desk", { height })`. 숨긴 창이라 프레임을 기다리지 않고 바로 잰다 (`main.ts`와 같다).
+- 내용이나 펼침이 바뀔 때마다 `fit()`: `#desk`의 폭과 높이를 재서(올림) `invoke("fit_desk", { width, height })`. 숨긴 창이라 프레임을 기다리지 않고 바로 잰다 (`main.ts`와 같다).
 - 시작: `invoke<DeskPayload>("desk_word").then(render)`, `listen<DeskPayload>("desk", e => render(e.payload))`.
   이벤트보다 먼저 만들어진 창도 첫 내용을 받게 하려고 명령으로 한 번 읽는다.
 
@@ -451,9 +450,11 @@ let timer = 0;
 
 - [ ] **Step 5: `src/desk.ts` — 클릭과 끌기**
 
-- `mousedown`(왼쪽 버튼): 누른 자리(`screenX`, `screenY`)를 `press`에 둔다.
-- `mousemove`: `press`가 있고 왼쪽 버튼이 눌린 채 4px 넘게 움직였으면 `press = null` 후 `invoke("desk_drag")`.
-- `mouseup`(왼쪽 버튼): `press`가 있으면 `press = null`. 그다음 아래 경우는 무시한다.
+Task 1에서 확인한 방식 (scratchpad의 `desk-spike/public/spike.html`과 같다).
+- `pointerdown`(왼쪽 버튼): `document.body.setPointerCapture(e.pointerId)`, 누른 자리(`screenX`, `screenY`)를 `press`에 두고 `dragging = false`. 펼치기 타이머를 끈다.
+- `pointermove`: `press`가 있고 4px 넘게 움직였으면 `dragging = true`, `invoke("desk_drag_start")`. `dragging`이면 움직일 때마다 `invoke("desk_drag_to")`.
+- `pointerup`(왼쪽 버튼): `dragging`이었으면 `invoke("desk_drag_end")` 뒤 `fit()`하고 끝 (클릭으로 치지 않는다).
+  아니면 클릭이다. 아래 경우는 무시한다.
   - 지금 단어가 없다 (다 외움)
   - 지난 외웠어요에서 500ms가 안 지났다
 
@@ -492,7 +493,7 @@ CDP는 `desk.html` 대상에 붙는다. 마우스 이벤트는 `Input.dispatchMo
 1. 세 모드(`menu.txt`에 `desk-mode:word`, `desk-mode:all`, `desk-mode:meaning`)의 접힌 모습. 0.3초 머문 뒤 펼친 모습과 창 높이 변화. 떠나면 접힘. 펼칠 때 창 아래쪽 y가 그대로다
 2. 펼친 채 클릭하면 외웠어요가 되고, 다음 단어가 접힌 채 나온다. 창 위에서 다시 0.3초 머물러도 안 펼쳐지고, 나갔다 들어오면 펼쳐진다
 3. 0.5초 안에 두 번 클릭하면 한 단어만 외운 것으로 처리된다 (`progress.*.json` 확인)
-4. 펼치기와 접기만 하고 앱을 다시 켜면 같은 자리다. 실제 마우스로 끌어 옮기고 0.5초 넘게 기다린 뒤 다시 켜면 옮긴 자리다. 끌기가 외웠어요로 처리되지 않는다. 다시 켜도 같은 단어다
+4. 펼치기와 접기만 하고 앱을 다시 켜면 같은 자리다. 실제 마우스로 끌어 옮긴 뒤 다시 켜면 옮긴 자리다. 끌기가 외웠어요로 처리되지 않는다. 다시 켜도 같은 단어다
 5. 클릭 카드 페이지에서 `__TAURI_INTERNALS__.invoke("next_word")`를 부르면 바탕화면 창도 같은 단어로 바뀐다 (이때 클릭 카드가 잠깐 뜬다는 걸 미리 알린다). 클릭 카드가 떠 있는 채로 바탕화면 창을 클릭하면 클릭 카드도 새 단어로 바뀐다.
    기본 위치에서 트레이 카드와 겹치면 트레이 카드가 위에 보인다
 6. `menu.txt`에 다른 단어장 `book:high`를 넣으면 바탕화면 창에 그 단어장의 단어가 뜬다 (빈 화면이 아님)
