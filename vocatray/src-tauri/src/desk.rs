@@ -77,6 +77,8 @@ pub fn open(app: &AppHandle) {
     if app.get_webview_window(LABEL).is_some() {
         return;
     }
+    #[cfg(windows)]
+    raise::watch(app);
     // 메뉴 이벤트(메인 스레드)에서 창을 만들면 Windows에서 멈출 수 있다 (WebView2) → 다른 스레드에서 만든다.
     let app = app.clone();
     std::thread::spawn(move || {
@@ -194,6 +196,18 @@ pub fn desk_memorize(app: AppHandle) {
     }
 }
 
+/// 커서가 정말 창 안에 있는가 — 화면이 받은 mouseleave가 진짜인지 가린다 (desk.ts).
+/// 펼치면 `fit_desk`가 창을 위로 옮긴 뒤 키우고, 그다음 WebView2가 늘어난다. 그 사이 몇 ms 동안 커서가 뒤의 창이나
+/// 아직 화면이 덮지 않은 자리에 걸려 mouseleave가 날 수 있다. 이 명령은 메인 스레드에서 `fit_desk`가 끝난 뒤에 돌아서
+/// 창은 이미 제자리, 제 크기다.
+#[tauri::command]
+pub fn desk_cursor_inside(window: WebviewWindow) -> bool {
+    let (Ok(cursor), Ok(pos), Ok(size)) = (window.cursor_position(), window.inner_position(), window.inner_size()) else {
+        return false;
+    };
+    Area { x: pos.x as f64, y: pos.y as f64, w: size.width as f64, h: size.height as f64 }.contains(cursor.x, cursor.y)
+}
+
 /// 끌기 시작 — 화면이 마우스를 붙잡고 있는 동안 `desk_drag_to`로 따라 옮긴다.
 /// Windows의 창 끌기(start_dragging)를 쓰지 않는 이유: 손을 뗀 것을 화면이 알 수 없어서 클릭과 끝을 가리기 어렵다.
 #[tauri::command]
@@ -298,4 +312,56 @@ pub fn fit_desk(window: WebviewWindow, width: f64, height: f64) {
     let (dx, dy) = frame_offset(&window);
     let _ = window.set_position(PhysicalPosition::new(x.round() as i32 - dx, y.round() as i32 - dy));
     let _ = window.set_size(PhysicalSize::new(w.round() as u32, h.round() as u32));
+}
+
+/// 다른 창으로 옮겨 갈 때마다 바탕화면 창을 '항상 위' 창들의 맨 위로 다시 올린다 (포커스는 가져가지 않는다).
+///
+/// '항상 위' 창끼리는 나중에 올라온 창이 위다. 이 창은 포커스를 받지 않아서 Windows가 올려 줄 일이 클릭밖에 없다.
+/// 그래서 다른 앱의 '항상 위' 창(트레이 팝업 등)이 한 번 위로 오면 클릭할 때까지 그 밑에 깔려 있었다.
+/// 새로 앞에 온 창이 '항상 위' 창이면 사용자가 지금 그 창을 쓰는 것이니 그대로 두고, 일반 창으로 옮겨 갈 때 올린다.
+/// 우리 앱의 창(카드, 작은 창)으로 옮겨 갈 때는 알림이 오지 않는다 (`WINEVENT_SKIPOWNPROCESS`) — 카드가 위에 보여야 한다.
+#[cfg(windows)]
+mod raise {
+    use std::sync::{Once, OnceLock};
+
+    use tauri::{AppHandle, Manager};
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EVENT_SYSTEM_FOREGROUND, GWL_EXSTYLE, GetWindowLongW, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        SetWindowPos, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WS_EX_TOPMOST,
+    };
+
+    static APP: OnceLock<AppHandle> = OnceLock::new();
+
+    /// 한 번만 건다. 메인 스레드에서 불러야 한다 — 알림이 훅을 건 스레드의 메시지 루프로 온다.
+    pub fn watch(app: &AppHandle) {
+        static ONCE: Once = Once::new();
+        ONCE.call_once(|| {
+            let _ = APP.set(app.clone());
+            unsafe {
+                SetWinEventHook(
+                    EVENT_SYSTEM_FOREGROUND,
+                    EVENT_SYSTEM_FOREGROUND,
+                    None,
+                    Some(on_foreground),
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                );
+            }
+        });
+    }
+
+    unsafe extern "system" fn on_foreground(_: HWINEVENTHOOK, _: u32, hwnd: HWND, _: i32, _: i32, _: u32, _: u32) {
+        let Some(Ok(desk)) = APP.get().and_then(|app| app.get_webview_window(super::LABEL)).map(|w| w.hwnd()) else {
+            return;
+        };
+        unsafe {
+            if GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0 {
+                return;
+            }
+            let _ = SetWindowPos(desk, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+    }
 }
