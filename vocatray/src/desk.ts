@@ -58,13 +58,26 @@ function render(p: DeskPayload) {
 }
 
 const root = document.documentElement;
+let crossings = 0; // 마우스가 드나들 때마다 늘린다 — 나갔는지 확인하는 사이 다시 들어왔으면 그 확인은 버린다
 root.addEventListener("mouseenter", () => {
+  crossings++;
+  // 나간 게 아니었다 (아래 mouseleave 참고) — 나갔다 들어온 것으로 치지 않는다
+  if (inside) return;
   inside = true;
   armed = true;
   clearTimeout(timer);
   timer = window.setTimeout(() => inside && armed && !press && setExpanded(true), EXPAND_DELAY);
 });
-root.addEventListener("mouseleave", () => {
+// 펼칠 때 창이 위로 커지는 동안 커서가 몇 ms 창 밖에 걸려 mouseleave가 나기도 한다. 그걸 믿고 접으면
+// 창이 다시 커서 밑으로 와서 또 펼치고, 또 접히기를 되풀이했다 → 실제 커서가 창 밖인지 Rust에 묻고 접는다.
+// 창 안이면 (다른 창이 바탕화면 창을 덮어 그 위로 간 경우일 수도 있다) 다시 들어오거나 창 밖으로 나갈 때까지 지켜본다.
+root.addEventListener("mouseleave", async () => {
+  const turn = ++crossings;
+  while (await invoke<boolean>("desk_cursor_inside")) {
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    if (turn !== crossings) return;
+  }
+  if (turn !== crossings) return;
   inside = false;
   armed = true;
   clearTimeout(timer);

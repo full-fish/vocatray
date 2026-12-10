@@ -1010,6 +1010,7 @@ pub fn run() {
             theme,
             desk::desk_word,
             desk::desk_memorize,
+            desk::desk_cursor_inside,
             desk::desk_drag_start,
             desk::desk_drag_to,
             desk::desk_drag_end,
