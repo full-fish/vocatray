@@ -1,6 +1,6 @@
 // 퀴즈 창 — 외운 단어(또는 모든 단어)에서 하나씩 뽑는다(맞힌 단어일수록 덜 나오고, 5번 연속 맞히면 안 나옴). 답은 눌러야 보인다.
-// 방향: 영어 → 뜻 / 뜻 → 영어 / 뜻 → 영어 쓰기. [틀렸어요]와 쓰기 오답은 그 단어를 "못 외웠어요"로 되돌리고,
-// 모든 단어에서 안 외운 단어를 맞히면 "외웠어요"로 친다.
+// 방향: 영어 → 뜻 / 뜻 → 영어 / 뜻 → 영어 쓰기. 외운 기록은 영어 → 뜻과 뜻 → 영어(쓰기 포함) 둘로 따로 둔다.
+// [틀렸어요]와 쓰기 오답은 그 방향에서 "못 외웠어요"로 되돌리고, 모든 단어에서 안 외운 단어를 맞히면 그 방향에서 "외웠어요"로 친다.
 import { invoke } from "@tauri-apps/api/core";
 import "./theme";
 import { fitPopup } from "./popup";
@@ -25,6 +25,8 @@ let right = 0;
 let wrong = 0;
 
 const isSpell = () => dir.value === "spell";
+// 기록 방향 (store::Mode). 쓰기는 뜻 → 영어와 같은 기록
+const mode = () => (dir.value === "en" ? "en" : "ko");
 
 function setRevealed(revealed: boolean) {
   quiz.classList.toggle("revealed", revealed);
@@ -89,7 +91,7 @@ function showScore() {
 
 async function show() {
   const all = scope.value === "all";
-  current = await invoke<MemorizedWord | null>("quiz_word", { book: book.value || null, all });
+  current = await invoke<MemorizedWord | null>("quiz_word", { book: book.value || null, all, mode: mode() });
   question.hidden = !current;
   question.scrollTop = 0;
   setRevealed(false);
@@ -97,7 +99,7 @@ async function show() {
   $("empty").hidden = current !== null;
   $("empty").textContent = all
     ? "이 단어장의 단어를 모두 5번 연속 맞혔어요! 🎉"
-    : "이 단어장엔 퀴즈에 낼 외운 단어가 없어요. 카드에서 [외웠어요]를 누른 단어로 퀴즈를 내요. 5번 연속 맞힌 단어는 더 내지 않아요.";
+    : "이 단어장엔 이 방향으로 퀴즈에 낼 외운 단어가 없어요. 카드에서 [외웠어요]를 누른 단어와 [모든 단어]에서 맞힌 단어로 퀴즈를 내요. 5번 연속 맞힌 단어는 더 내지 않아요.";
   $("score").hidden = !current;
   showScore();
   answer.value = "";
@@ -119,7 +121,7 @@ async function record(correct: boolean) {
   q.correct += Number(correct);
   q.streak = correct ? q.streak + 1 : 0;
   showScore();
-  await invoke("quiz_answer", { key: current.key, correct });
+  await invoke("quiz_answer", { key: current.key, correct, mode: mode() });
 }
 
 async function answerWith(correct: boolean) {
@@ -161,17 +163,12 @@ scope.addEventListener("change", () => {
   localStorage.setItem("quiz-scope", scope.value);
   show();
 });
-// 방향을 바꾸면 지금 문제를 그대로 두고 가리는 쪽만 바꾼다.
-// 쓰기로 들어가거나 나올 때만 새 문제 — 이미 본 단어를 쓰거나 채점한 문제를 또 채점하지 않게.
+// 방향을 바꾸면 늘 새 문제. 방향마다 기록이 따로라 지금 문제가 새 방향에선 낼 단어가 아닐 수 있고,
+// 쓰기로 들어가거나 나올 때 이미 본 단어를 쓰거나 채점한 문제를 또 채점하지 않게.
 dir.addEventListener("change", () => {
-  const newQuestion = isSpell() || quiz.dataset.dir === "spell";
   localStorage.setItem("quiz-dir", dir.value);
   setDir();
-  if (newQuestion) show();
-  else {
-    setRevealed(false);
-    fitPopup();
-  }
+  show();
 });
 
 async function start() {
