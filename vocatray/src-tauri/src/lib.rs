@@ -37,7 +37,7 @@ use tauri_plugin_autostart::ManagerExt;
 
 use picker::Picker;
 use placement::{Area, place_card};
-use store::{Progress, QuizCount, QuizStats, Settings};
+use store::{Mode, Progress, QuizCount, QuizStats, Settings};
 use wordbook::{Word, WordBook};
 
 /// 마우스가 아이콘 위에 이만큼 머물러야 카드를 띄운다 — 지나가기만 해서는 카드가 뜨지 않게.
@@ -124,19 +124,19 @@ impl AppState {
             .unwrap_or(&self.books[0])
     }
 
-    /// 선택한 단어장 − 외운 단어
+    /// 선택한 단어장 − 외운 단어 (어느 방향으로든 외운 단어는 카드에 내지 않는다)
     fn candidates(&self) -> Vec<String> {
         self.book()
             .words
             .iter()
             .map(Word::key)
-            .filter(|key| !self.progress.is_memorized(key))
+            .filter(|key| !self.progress.is_memorized_any(key))
             .collect()
     }
 
-    /// 퀴즈에 낼 단어 — `book` 단어장(`None`이면 모든 단어장)에서 `all`이면 외웠든 안 외웠든 모두, 아니면 외운 단어만.
-    /// 진짜 외운 단어는 뺀다. 같은 단어가 여러 단어장에 있으면 지금 단어장의 뜻.
-    fn quiz_candidates(&self, book: Option<&str>, all: bool) -> Vec<(String, &Word)> {
+    /// 퀴즈에 낼 단어: `book` 단어장(`None`이면 모든 단어장)에서 `all`이면 외웠든 안 외웠든 모두, 아니면 `mode` 방향으로 외운 단어만.
+    /// 그 방향의 진짜 외운 단어는 뺀다. 같은 단어가 여러 단어장에 있으면 지금 단어장의 뜻.
+    fn quiz_candidates(&self, book: Option<&str>, all: bool, mode: Mode) -> Vec<(String, &Word)> {
         let books: Vec<&WordBook> = match book.and_then(|id| self.books.iter().find(|b| b.id == id)) {
             Some(b) => vec![b],
             None => std::iter::once(self.book()).chain(&self.books).collect(),
@@ -147,8 +147,8 @@ impl AppState {
             .flat_map(|b| &b.words)
             .map(|w| (w.key(), w))
             .filter(|(key, _)| seen.insert(key.clone()))
-            .filter(|(key, _)| all || self.progress.is_memorized(key))
-            .filter(|(key, _)| !self.progress.quiz_stats(key).mastered())
+            .filter(|(key, _)| all || self.progress.is_memorized(key, mode))
+            .filter(|(key, _)| !self.progress.quiz_stats(key, mode).mastered())
             .collect()
     }
 
@@ -180,12 +180,15 @@ impl AppState {
         self.upcoming = None;
     }
 
-    /// [외웠어요] — 지금 단어를 외움으로 기록하고 다음 단어로. 기록했으면 `true` (저장은 부르는 쪽이 한다).
+    /// [외웠어요]: 지금 단어를 두 방향 모두 외움으로 기록하고 다음 단어로. 기록했으면 `true` (저장은 부르는 쪽이 한다).
     /// [◀ 이전]으로 돌아온 이미 외운 단어는 기록을 다시 쓰지 않고 넘어가기만 한다.
     fn memorize_current(&mut self) -> bool {
         let recorded = match self.current.clone() {
-            Some(key) if !self.progress.is_memorized(&key) => {
-                self.progress.set_memorized(&key, true, store::now());
+            Some(key) if !self.progress.is_memorized_any(&key) => {
+                let at = store::now();
+                for mode in Mode::ALL {
+                    self.progress.set_memorized(&key, mode, true, at.clone());
+                }
                 true
             }
             _ => false,
@@ -215,7 +218,7 @@ impl AppState {
             card,
             seq: self.seq,
             word,
-            memorized: self.current.as_ref().is_some_and(|key| self.progress.is_memorized(key)),
+            memorized: self.current.as_ref().is_some_and(|key| self.progress.is_memorized_any(key)),
             has_previous: self.previous.is_some(),
             book_title: book.title.clone(),
             remaining: self.candidates().len(),
@@ -445,12 +448,12 @@ fn memorize(app: AppHandle) {
     present(&app, Card::Click);
 }
 
-/// [외웠어요] 자리의 [못 외웠어요] — [◀ 이전]으로 돌아온 단어를 되돌리고 그 단어에 머문다.
+/// [외웠어요] 자리의 [못 외웠어요]: [◀ 이전]으로 돌아온 단어를 두 방향 모두 되돌리고 그 단어에 머문다.
 #[tauri::command]
 fn unmemorize(app: AppHandle) {
     let key = lock(&app).current.clone();
     if let Some(key) = key {
-        forget_word(app.clone(), key);
+        forget(&app, &key, &Mode::ALL);
     }
     present(&app, Card::Click);
 }
@@ -490,23 +493,23 @@ struct MemorizedWord {
     mastered: bool,
 }
 
-/// 외운 단어 — 최근에 외운 것부터. 외운 기록은 단어장과 상관없이 단어마다 하나라
+/// `mode` 방향으로 외운 단어: 최근에 외운 것부터. 외운 기록은 단어장과 상관없이 단어마다 하나라
 /// 모든 단어장에서 찾는다 (같은 단어가 여러 단어장에 있으면 지금 단어장의 뜻).
 #[tauri::command]
-fn memorized_words(app: AppHandle) -> Vec<MemorizedWord> {
-    memorized(&lock(&app))
+fn memorized_words(app: AppHandle, mode: Mode) -> Vec<MemorizedWord> {
+    memorized(&lock(&app), mode)
 }
 
 /// 퀴즈 한 문제 — `AppState::quiz_candidates`에서 가중치대로 뽑는다 (picker::pick_weighted). 낼 단어가 없으면 `None`.
 #[tauri::command]
-fn quiz_word(app: AppHandle, book: Option<String>, all: bool) -> Option<MemorizedWord> {
+fn quiz_word(app: AppHandle, book: Option<String>, all: bool, mode: Mode) -> Option<MemorizedWord> {
     let s = lock(&app);
-    let candidates = s.quiz_candidates(book.as_deref(), all);
-    let quiz: Vec<QuizStats> = candidates.iter().map(|(key, _)| s.progress.quiz_stats(key)).collect();
+    let candidates = s.quiz_candidates(book.as_deref(), all, mode);
+    let quiz: Vec<QuizStats> = candidates.iter().map(|(key, _)| s.progress.quiz_stats(key, mode)).collect();
     let streaks: Vec<u32> = quiz.iter().map(|q| q.streak).collect();
     let i = picker::pick_weighted(&streaks, fastrand::f64())?;
     let (key, word) = &candidates[i];
-    let at = s.progress.words.get(key).map(|r| r.at.clone()).unwrap_or_default();
+    let at = s.progress.words.get(key).map(|r| r.mode(mode).at.clone()).unwrap_or_default();
     Some(MemorizedWord { key: key.clone(), at, word: (*word).clone(), quiz: quiz[i], mastered: false })
 }
 
@@ -528,6 +531,8 @@ struct BookStat {
     title: String,
     total: usize,
     memorized: usize,
+    /// 외운 단어 중 진짜 외운 단어
+    mastered: usize,
 }
 
 #[derive(Serialize)]
@@ -544,50 +549,56 @@ struct Stats {
     quiz_today: QuizCount,
 }
 
-/// 통계 창
+/// 통계 창: 모두 `mode` 방향의 기록
 #[tauri::command]
-fn stats(app: AppHandle) -> Stats {
+fn stats(app: AppHandle, mode: Mode) -> Stats {
     let s = lock(&app);
     let books = s
         .books
         .iter()
-        .map(|b| BookStat {
-            title: b.title.clone(),
-            total: b.words.len(),
-            memorized: b.words.iter().filter(|w| s.progress.is_memorized(&w.key())).count(),
+        .map(|b| {
+            let memorized: Vec<String> =
+                b.words.iter().map(Word::key).filter(|key| s.progress.is_memorized(key, mode)).collect();
+            BookStat {
+                title: b.title.clone(),
+                total: b.words.len(),
+                mastered: memorized.iter().filter(|key| s.progress.quiz_stats(key, mode).mastered()).count(),
+                memorized: memorized.len(),
+            }
         })
         .collect();
-    let records = s.progress.words.values();
+    let records = s.progress.words.values().map(|r| r.mode(mode));
     Stats {
         books,
         memorized_at: records.clone().filter(|r| r.memorized).map(|r| r.at.clone()).collect(),
         quiz_asked: records.clone().filter_map(|r| r.quiz.as_ref()).map(|q| q.value.asked).sum(),
         quiz_correct: records.filter_map(|r| r.quiz.as_ref()).map(|q| q.value.correct).sum(),
-        quiz_month: s.progress.quiz_since(&store::local_day(29)),
-        quiz_week: s.progress.quiz_since(&store::local_day(6)),
-        quiz_today: s.progress.quiz_since(&store::local_day(0)),
+        quiz_month: s.progress.quiz_since(&store::local_day(29), mode),
+        quiz_week: s.progress.quiz_since(&store::local_day(6), mode),
+        quiz_today: s.progress.quiz_since(&store::local_day(0), mode),
     }
 }
 
-/// 퀴즈 채점. 틀리면 그 단어의 가중치를 처음으로 되돌리고 "못 외웠어요"로 바꿔 카드에 다시 나오게 한다.
+/// 퀴즈 채점: `mode` 방향의 기록만 바꾼다. 틀리면 그 단어의 가중치를 처음으로 되돌리고 그 방향에서 "못 외웠어요"로 바꾼다
+/// (두 방향 모두 못 외운 단어가 되면 카드에 다시 나온다).
 /// 모든 단어에서 낸 문제를 맞히면 외운 단어로 친다 (처음 깐 사람이 아는 단어를 퀴즈로 걸러 내게).
 #[tauri::command]
-fn quiz_answer(app: AppHandle, key: String, correct: bool) {
+fn quiz_answer(app: AppHandle, key: String, correct: bool, mode: Mode) {
     {
         let mut s = lock(&app);
         let at = store::now();
-        s.progress.record_quiz(&key, correct, at.clone(), &store::local_day(0));
+        s.progress.record_quiz(&key, mode, correct, at.clone(), &store::local_day(0));
         if !correct {
-            s.progress.set_memorized(&key, false, at);
-        } else if !s.progress.is_memorized(&key) {
-            s.progress.set_memorized(&key, true, at);
+            s.progress.set_memorized(&key, mode, false, at);
+        } else if !s.progress.is_memorized(&key, mode) {
+            s.progress.set_memorized(&key, mode, true, at);
         }
         s.save();
     }
     progress_changed(&app);
 }
 
-fn memorized(s: &AppState) -> Vec<MemorizedWord> {
+fn memorized(s: &AppState, mode: Mode) -> Vec<MemorizedWord> {
     let mut index: HashMap<String, &Word> = HashMap::new();
     for word in std::iter::once(s.book()).chain(&s.books).flat_map(|b| &b.words) {
         index.entry(word.key()).or_insert(word);
@@ -596,10 +607,11 @@ fn memorized(s: &AppState) -> Vec<MemorizedWord> {
         .progress
         .words
         .iter()
+        .map(|(key, record)| (key, record.mode(mode)))
         .filter(|(_, record)| record.memorized)
         .filter_map(|(key, record)| {
             let word = (*index.get(key)?).clone();
-            let quiz = s.progress.quiz_stats(key);
+            let quiz = record.quiz.as_ref().map(|q| q.value).unwrap_or_default();
             Some(MemorizedWord { key: key.clone(), at: record.at.clone(), word, quiz, mastered: quiz.mastered() })
         })
         .collect();
@@ -607,18 +619,27 @@ fn memorized(s: &AppState) -> Vec<MemorizedWord> {
     words
 }
 
-/// 외운 단어를 "못 외웠어요"로 되돌린다 — 외운 단어 창·클릭 카드에서 부른다.
+/// 외운 단어 창의 [못 외웠어요]: 보고 있는 방향만 되돌린다.
 #[tauri::command]
-fn forget_word(app: AppHandle, key: String) {
+fn forget_word(app: AppHandle, key: String, mode: Mode) {
+    forget(&app, &key, &[mode]);
+}
+
+/// `modes` 방향 중 외운 방향을 "못 외웠어요"로 되돌린다. 외우지 않은 방향의 기록은 건드리지 않는다.
+fn forget(app: &AppHandle, key: &str, modes: &[Mode]) {
     {
-        let mut s = lock(&app);
-        if !s.progress.is_memorized(&key) {
+        let mut s = lock(app);
+        let memorized: Vec<Mode> = modes.iter().copied().filter(|&mode| s.progress.is_memorized(key, mode)).collect();
+        if memorized.is_empty() {
             return;
         }
-        s.progress.set_memorized(&key, false, store::now());
+        let at = store::now();
+        for mode in memorized {
+            s.progress.set_memorized(key, mode, false, at.clone());
+        }
         s.save();
     }
-    progress_changed(&app);
+    progress_changed(app);
 }
 
 /// 내 기록이 바뀌었다 — 동기화 스레드에 알리고, 열려 있는 외운 단어 창이 다시 읽게 한다.
@@ -1103,6 +1124,13 @@ mod tests {
         key
     }
 
+    /// 카드의 [못 외웠어요]: 두 방향 모두 되돌린다 (`forget`과 같다)
+    fn forget_all(s: &mut AppState, key: &str) {
+        for mode in Mode::ALL {
+            s.progress.set_memorized(key, mode, false, store::now());
+        }
+    }
+
     #[test]
     fn back_returns_to_mistakenly_memorized_word_then_next_resumes() {
         let mut s = state(&["a", "b", "c", "d"]);
@@ -1116,7 +1144,7 @@ mod tests {
         assert!(card.memorized, "[못 외웠어요]가 떠야 한다");
         assert!(!card.has_previous, "한 번만 돌아간다");
 
-        s.progress.set_memorized(&first, false, store::now()); // [못 외웠어요]
+        forget_all(&mut s, &first); // [못 외웠어요]
         assert!(!s.payload(Card::Click).memorized);
         s.advance(); // [다음]
         assert_eq!(s.current, second, "돌아가기 전에 보던 단어로 온다");
@@ -1134,7 +1162,7 @@ mod tests {
         s.back();
         assert_eq!(s.current.as_deref(), Some("a"));
         assert_eq!(s.candidates().len(), 0);
-        s.progress.set_memorized("a", false, store::now());
+        forget_all(&mut s, "a");
         assert_eq!(s.candidates(), ["a"]);
     }
 
@@ -1143,15 +1171,19 @@ mod tests {
         let mut s = state(&["a", "b", "c"]);
         let now = store::now();
         for key in ["a", "b"] {
-            s.progress.set_memorized(key, true, now.clone());
+            s.progress.set_memorized(key, Mode::Ko, true, now.clone());
         }
         for _ in 0..store::MASTERED_STREAK {
-            s.progress.record_quiz("b", true, now.clone(), "2026-11-05");
+            s.progress.record_quiz("b", Mode::Ko, true, now.clone(), "2026-11-05");
         }
-        let keys = |all| s.quiz_candidates(None, all).into_iter().map(|(k, _)| k).collect::<Vec<_>>();
+        let keys = |all| s.quiz_candidates(None, all, Mode::Ko).into_iter().map(|(k, _)| k).collect::<Vec<_>>();
         assert_eq!(keys(false), ["a"], "외운 단어 중 진짜 외운 b는 빠진다");
         assert_eq!(keys(true), ["a", "c"], "안 외운 c도 나온다");
-        assert!(s.quiz_candidates(Some("없는 단어장"), false).len() == 1, "없는 단어장이면 모든 단어장");
+        assert!(s.quiz_candidates(Some("없는 단어장"), false, Mode::Ko).len() == 1, "없는 단어장이면 모든 단어장");
+        // 영어 → 뜻은 기록이 따로라서 뜻 → 영어로 외운 단어도, 진짜 외운 b도 아직 아니다
+        let en = |all| s.quiz_candidates(None, all, Mode::En).into_iter().map(|(k, _)| k).collect::<Vec<_>>();
+        assert!(en(false).is_empty());
+        assert_eq!(en(true), ["a", "b", "c"]);
     }
 
     #[test]
@@ -1160,14 +1192,14 @@ mod tests {
         s.advance();
         let first = s.current.clone().unwrap();
         assert!(s.memorize_current());
-        assert!(s.progress.is_memorized(&first));
+        assert!(Mode::ALL.iter().all(|&mode| s.progress.is_memorized(&first, mode)), "카드의 [외웠어요]는 두 방향 모두");
         assert_eq!(s.previous.as_deref(), Some(first.as_str()));
         assert_ne!(s.current.as_deref(), Some(first.as_str()));
 
         s.back(); // 트레이 카드 ◀ — 이미 외운 단어로 돌아왔다
-        let at = s.progress.words[&first].at.clone();
+        let at = s.progress.words[&first].ko.at.clone();
         assert!(!s.memorize_current(), "이미 외운 단어는 기록을 다시 쓰지 않는다");
-        assert_eq!(s.progress.words[&first].at, at);
+        assert_eq!(s.progress.words[&first].ko.at, at);
         assert_ne!(s.current.as_deref(), Some(first.as_str()), "다음 단어로 넘어간다");
     }
 
@@ -1178,7 +1210,7 @@ mod tests {
         assert_eq!(s.current.as_deref(), Some("b"));
 
         let mut s = state(&["a", "b"]);
-        s.progress.set_memorized("b", true, store::now());
+        s.progress.set_memorized("b", Mode::En, true, store::now()); // 한 방향만 외워도 카드에서 빠진다
         s.restore_current(Some("b".into()));
         assert_eq!(s.current, None, "그사이 외운 단어면 새로 고른다");
         s.restore_current(Some("zzz".into()));

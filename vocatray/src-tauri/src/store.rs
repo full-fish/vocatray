@@ -26,14 +26,83 @@ pub struct Stamped<T> {
     pub at: String,
 }
 
-/// 되돌리기도 지우지 않고 `memorized: false`로 남긴다 — 동기화 때 옛 "외웠음"이 되살아나지 않게.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct WordRecord {
+/// 퀴즈 방향. 방향마다 외운 기록과 퀴즈 기록을 따로 둔다.
+/// 뜻 → 영어 쓰기는 뜻 → 영어와 같은 기록을 쓴다 (둘 다 뜻을 보고 영어를 떠올린다).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    /// 영어 → 뜻
+    En,
+    /// 뜻 → 영어, 뜻 → 영어 쓰기
+    Ko,
+}
+
+impl Mode {
+    pub const ALL: [Mode; 2] = [Mode::En, Mode::Ko];
+}
+
+/// 한 방향의 기록. 되돌리기도 지우지 않고 `memorized: false`로 남긴다. 동기화 때 옛 "외웠음"이 되살아나지 않게.
+/// 손대지 않은 방향은 `at`이 빈 문자열이라 다른 기기의 어떤 기록과 합쳐도 진다.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ModeRecord {
     pub memorized: bool,
     pub at: String,
     /// 퀴즈 기록 — 시각을 따로 둬서 퀴즈를 풀어도 `at`(외운 날짜)이 바뀌지 않는다
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quiz: Option<Stamped<QuizStats>>,
+}
+
+impl ModeRecord {
+    fn is_blank(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// 다른 기기의 같은 방향 기록을 합친다. `at`이 더 최근인 쪽이 이기고, 시각이 같으면 "외웠음"이 이긴다.
+    /// 퀴즈 기록은 따로 최근 것이 이긴다. 바뀌었으면 true
+    fn merge(&mut self, theirs: &ModeRecord) -> bool {
+        let mut changed = false;
+        if theirs.at > self.at || (theirs.at == self.at && theirs.memorized && !self.memorized) {
+            self.memorized = theirs.memorized;
+            self.at = theirs.at.clone();
+            changed = true;
+        }
+        if let Some(tq) = &theirs.quiz {
+            // 시각이 같으면 횟수가 큰 쪽, 기기마다 다른 쪽을 고르지 않게
+            let rank = |q: &Stamped<QuizStats>| (q.at.clone(), q.value.asked, q.value.correct, q.value.streak);
+            if self.quiz.as_ref().is_none_or(|mq| rank(tq) > rank(mq)) {
+                self.quiz = Some(tq.clone());
+                changed = true;
+            }
+        }
+        changed
+    }
+}
+
+/// 단어 하나의 기록. 0.1.19까지 방향 없이 하나로 쓰던 칸(`memorized`, `at`, `quiz`)이 그대로 뜻 → 영어가 되고,
+/// 영어 → 뜻은 `en` 안에 따로 둔다. 파일 형식이 그대로라 옮기는 작업 없이 읽히고,
+/// 옛 버전 앱과도 동기화된다 (옛 앱은 `en`을 모르고 건너뛴다).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct WordRecord {
+    #[serde(flatten)]
+    pub ko: ModeRecord,
+    #[serde(default, skip_serializing_if = "ModeRecord::is_blank")]
+    pub en: ModeRecord,
+}
+
+impl WordRecord {
+    pub fn mode(&self, mode: Mode) -> &ModeRecord {
+        match mode {
+            Mode::En => &self.en,
+            Mode::Ko => &self.ko,
+        }
+    }
+
+    fn mode_mut(&mut self, mode: Mode) -> &mut ModeRecord {
+        match mode {
+            Mode::En => &mut self.en,
+            Mode::Ko => &mut self.ko,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
@@ -61,6 +130,10 @@ pub struct QuizCount {
     pub correct: u32,
 }
 
+/// 기간별 정답률용: 기기 ID → 날짜(그 컴퓨터 날짜, `local_day`) → 그날 퀴즈 횟수.
+/// 더하는 값이라 기기마다 따로 세고 읽을 때 더한다. 하나로 세면 합칠 때 최근 것만 남거나 두 번 세진다.
+pub type QuizDays = BTreeMap<String, BTreeMap<String, QuizCount>>;
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Progress {
@@ -69,10 +142,12 @@ pub struct Progress {
     pub selected_book: Option<Stamped<String>>,
     #[serde(default)]
     pub words: BTreeMap<String, WordRecord>,
-    /// 기간별 정답률용 — 기기 ID → 날짜(그 컴퓨터 날짜, `local_day`) → 그날 퀴즈 횟수.
-    /// 더하는 값이라 기기마다 따로 세고 읽을 때 더한다 — 하나로 세면 합칠 때 최근 것만 남거나 두 번 세진다.
+    /// 뜻 → 영어 퀴즈 횟수 (0.1.19까지 방향 없이 세던 것도 여기)
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub quiz_days: BTreeMap<String, BTreeMap<String, QuizCount>>,
+    pub quiz_days: QuizDays,
+    /// 영어 → 뜻 퀴즈 횟수
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub en_quiz_days: QuizDays,
 }
 
 impl Progress {
@@ -85,32 +160,41 @@ impl Progress {
         self.words.is_empty() && self.selected_book.is_none()
     }
 
-    pub fn is_memorized(&self, key: &str) -> bool {
-        self.words.get(key).is_some_and(|r| r.memorized)
+    pub fn is_memorized(&self, key: &str, mode: Mode) -> bool {
+        self.words.get(key).is_some_and(|r| r.mode(mode).memorized)
+    }
+
+    /// 어느 방향으로든 외웠다. 카드는 이런 단어를 건너뛴다
+    pub fn is_memorized_any(&self, key: &str) -> bool {
+        Mode::ALL.iter().any(|&mode| self.is_memorized(key, mode))
     }
 
     /// 못 외웠어요로 되돌리면 연속으로 맞힌 횟수도 처음부터 — 다시 외우자마자 진짜 외운 단어가 되지 않게
-    pub fn set_memorized(&mut self, key: &str, memorized: bool, at: String) {
-        let mut quiz = self.words.get(key).and_then(|r| r.quiz.clone());
-        if let Some(q) = quiz.as_mut().filter(|q| !memorized && q.value.streak > 0) {
+    pub fn set_memorized(&mut self, key: &str, mode: Mode, memorized: bool, at: String) {
+        let record = self.words.entry(key.to_string()).or_default().mode_mut(mode);
+        if let Some(q) = record.quiz.as_mut().filter(|q| !memorized && q.value.streak > 0) {
             q.value.streak = 0;
             q.at = at.clone();
         }
-        self.words.insert(key.to_string(), WordRecord { memorized, at, quiz });
+        record.memorized = memorized;
+        record.at = at;
     }
 
-    pub fn quiz_stats(&self, key: &str) -> QuizStats {
-        self.words.get(key).and_then(|r| r.quiz.as_ref()).map(|q| q.value).unwrap_or_default()
+    pub fn quiz_stats(&self, key: &str, mode: Mode) -> QuizStats {
+        self.words.get(key).and_then(|r| r.mode(mode).quiz.as_ref()).map(|q| q.value).unwrap_or_default()
+    }
+
+    pub fn quiz_days(&self, mode: Mode) -> &QuizDays {
+        match mode {
+            Mode::En => &self.en_quiz_days,
+            Mode::Ko => &self.quiz_days,
+        }
     }
 
     /// 퀴즈 채점 — 맞히면 가중치가 반으로, 틀리면 처음(1)으로 돌아간다. 나온·맞힌 횟수는 쌓이기만 한다.
     /// `day`(이 컴퓨터 날짜)의 이 기기 횟수에도 더한다. 처음 보는 단어(모든 단어에서 낸 문제)면 못 외운 단어로 기록을 만든다.
-    pub fn record_quiz(&mut self, key: &str, correct: bool, at: String, day: &str) {
-        let record = self.words.entry(key.to_string()).or_insert_with(|| WordRecord {
-            memorized: false,
-            at: at.clone(),
-            quiz: None,
-        });
+    pub fn record_quiz(&mut self, key: &str, mode: Mode, correct: bool, at: String, day: &str) {
+        let record = self.words.entry(key.to_string()).or_default().mode_mut(mode);
         let mut stats = record.quiz.as_ref().map(|q| q.value).unwrap_or_default();
         stats.asked += 1;
         if correct {
@@ -120,15 +204,20 @@ impl Progress {
             stats.streak = 0;
         }
         record.quiz = Some(Stamped { value: stats, at });
-        let count = self.quiz_days.entry(self.device.clone()).or_default().entry(day.to_string()).or_default();
+        let device = self.device.clone();
+        let days = match mode {
+            Mode::En => &mut self.en_quiz_days,
+            Mode::Ko => &mut self.quiz_days,
+        };
+        let count = days.entry(device).or_default().entry(day.to_string()).or_default();
         count.asked += 1;
         count.correct += u32::from(correct);
     }
 
-    /// `first_day`(그날 포함)부터 모든 기기에서 푼 퀴즈 횟수
-    pub fn quiz_since(&self, first_day: &str) -> QuizCount {
+    /// `first_day`(그날 포함)부터 모든 기기에서 그 방향으로 푼 퀴즈 횟수
+    pub fn quiz_since(&self, first_day: &str, mode: Mode) -> QuizCount {
         let mut sum = QuizCount::default();
-        let days = self.quiz_days.values().flat_map(|days| days.iter());
+        let days = self.quiz_days(mode).values().flat_map(|days| days.iter());
         for (_, count) in days.filter(|(day, _)| day.as_str() >= first_day) {
             sum.asked += count.asked;
             sum.correct += count.correct;
@@ -144,7 +233,7 @@ impl Progress {
         self.selected_book = Some(Stamped { value: id.to_string(), at });
     }
 
-    /// 다른 기기 기록을 합친다 — 단어마다 `at`이 더 최근인 기록이 이기고, 시각이 같으면 "외웠음"이 이긴다.
+    /// 다른 기기 기록을 합친다. 단어의 방향마다 `at`이 더 최근인 기록이 이기고, 시각이 같으면 "외웠음"이 이긴다.
     /// 퀴즈 기록과 단어장 선택도 따로 최근 것이 이긴다. 합친 결과가 달라졌으면 true.
     /// 어느 기기에서 어떤 순서로 합쳐도 결과가 같다 → 기기마다 합친 기록이 결국 같아진다.
     pub fn merge(&mut self, other: &Progress) -> bool {
@@ -155,18 +244,8 @@ impl Progress {
                 changed = true;
                 continue;
             };
-            if theirs.at > mine.at || (theirs.at == mine.at && theirs.memorized && !mine.memorized) {
-                mine.memorized = theirs.memorized;
-                mine.at = theirs.at.clone();
-                changed = true;
-            }
-            if let Some(tq) = &theirs.quiz {
-                // 시각이 같으면 횟수가 큰 쪽 — 기기마다 다른 쪽을 고르지 않게
-                let rank = |q: &Stamped<QuizStats>| (q.at.clone(), q.value.asked, q.value.correct, q.value.streak);
-                if mine.quiz.as_ref().is_none_or(|mq| rank(tq) > rank(mq)) {
-                    mine.quiz = Some(tq.clone());
-                    changed = true;
-                }
+            for mode in Mode::ALL {
+                changed |= mine.mode_mut(mode).merge(theirs.mode(mode));
             }
         }
         if let Some(theirs) = &other.selected_book {
@@ -179,19 +258,26 @@ impl Progress {
                 changed = true;
             }
         }
-        // 기기마다 하루 횟수는 늘기만 한다 → 칸마다 큰 쪽이 그 기기의 최신 값 (더하지 않으니 두 번 세지 않는다)
-        for (device, days) in &other.quiz_days {
-            let mine = self.quiz_days.entry(device.clone()).or_default();
-            for (day, theirs) in days {
-                let count = mine.entry(day.clone()).or_default();
-                if (theirs.asked, theirs.correct) > (count.asked, count.correct) {
-                    *count = *theirs;
-                    changed = true;
-                }
-            }
-        }
+        changed |= merge_quiz_days(&mut self.quiz_days, &other.quiz_days);
+        changed |= merge_quiz_days(&mut self.en_quiz_days, &other.en_quiz_days);
         changed
     }
+}
+
+/// 기기마다 하루 횟수는 늘기만 한다 → 칸마다 큰 쪽이 그 기기의 최신 값 (더하지 않으니 두 번 세지 않는다)
+fn merge_quiz_days(mine: &mut QuizDays, theirs: &QuizDays) -> bool {
+    let mut changed = false;
+    for (device, days) in theirs {
+        let mine = mine.entry(device.clone()).or_default();
+        for (day, theirs) in days {
+            let count = mine.entry(day.clone()).or_default();
+            if (theirs.asked, theirs.correct) > (count.asked, count.correct) {
+                *count = *theirs;
+                changed = true;
+            }
+        }
+    }
+    changed
 }
 
 /// 이 컴퓨터 날짜로 `days_ago`일 전 (`0`이면 오늘, 예: `2026-11-05`).
@@ -315,6 +401,7 @@ fn new_device_id() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use Mode::{En, Ko};
 
     /// 테스트마다 비어 있는 임시 폴더 — 끝나면 지운다.
     struct TempDir(PathBuf);
@@ -396,7 +483,7 @@ mod tests {
     fn progress_round_trips_and_leaves_no_temp_file() {
         let dir = TempDir::new();
         let mut progress = Progress::new("pc-1");
-        progress.set_memorized("change", true, now());
+        progress.set_memorized("change", Ko, true, now());
         progress.select_book("middle", now());
         save_progress(&dir.0, &progress).unwrap();
 
@@ -418,9 +505,9 @@ mod tests {
     #[test]
     fn unmemorize_keeps_a_record_instead_of_deleting() {
         let mut progress = Progress::new("pc-1");
-        progress.set_memorized("apple", true, now());
-        progress.set_memorized("apple", false, now());
-        assert!(!progress.is_memorized("apple"));
+        progress.set_memorized("apple", Ko, true, now());
+        progress.set_memorized("apple", Ko, false, now());
+        assert!(!progress.is_memorized("apple", Ko));
         assert!(progress.words.contains_key("apple"));
     }
 
@@ -430,41 +517,41 @@ mod tests {
     #[test]
     fn merge_keeps_words_memorized_on_either_device() {
         let mut pc = Progress::new("pc");
-        pc.set_memorized("apple", true, T1.into());
+        pc.set_memorized("apple", Ko, true, T1.into());
         let mut mac = Progress::new("mac");
-        mac.set_memorized("banana", true, T2.into());
+        mac.set_memorized("banana", Ko, true, T2.into());
 
         assert!(pc.merge(&mac));
-        assert!(pc.is_memorized("apple") && pc.is_memorized("banana"));
+        assert!(pc.is_memorized("apple", Ko) && pc.is_memorized("banana", Ko));
         assert_eq!(pc.device, "pc");
     }
 
     #[test]
     fn merge_newer_undo_wins_and_older_memorized_does_not_come_back() {
         let mut pc = Progress::new("pc");
-        pc.set_memorized("apple", true, T1.into());
+        pc.set_memorized("apple", Ko, true, T1.into());
         let mut mac = pc.clone();
-        mac.set_memorized("apple", false, T2.into()); // 맥에서 되돌림
+        mac.set_memorized("apple", Ko, false, T2.into()); // 맥에서 되돌림
 
         assert!(pc.merge(&mac));
-        assert!(!pc.is_memorized("apple"));
+        assert!(!pc.is_memorized("apple", Ko));
         // 반대로 맥이 PC의 옛 기록을 합쳐도 되돌린 상태가 유지된다
         assert!(!mac.merge(&pc));
-        assert!(!mac.is_memorized("apple"));
+        assert!(!mac.is_memorized("apple", Ko));
     }
 
     #[test]
     fn merge_same_time_prefers_memorized() {
         let mut a = Progress::new("a");
-        a.set_memorized("apple", false, T1.into());
+        a.set_memorized("apple", Ko, false, T1.into());
         let mut b = Progress::new("b");
-        b.set_memorized("apple", true, T1.into());
+        b.set_memorized("apple", Ko, true, T1.into());
 
         let mut a2 = a.clone();
         a2.merge(&b);
         let mut b2 = b.clone();
         b2.merge(&a);
-        assert!(a2.is_memorized("apple") && b2.is_memorized("apple"));
+        assert!(a2.is_memorized("apple", Ko) && b2.is_memorized("apple", Ko));
     }
 
     #[test]
@@ -489,10 +576,10 @@ mod tests {
     #[test]
     fn merge_reports_no_change_when_nothing_new() {
         let mut pc = Progress::new("pc");
-        pc.set_memorized("apple", true, T2.into());
+        pc.set_memorized("apple", Ko, true, T2.into());
         pc.select_book("middle", T2.into());
         let mut old = Progress::new("mac");
-        old.set_memorized("apple", true, T1.into());
+        old.set_memorized("apple", Ko, true, T1.into());
         old.select_book("high", T1.into());
 
         let before = pc.clone();
@@ -506,35 +593,35 @@ mod tests {
     #[test]
     fn quiz_days_are_counted_per_device_and_summed_since_a_day() {
         let mut pc = Progress::new("pc");
-        pc.set_memorized("apple", true, T1.into());
-        pc.record_quiz("apple", true, T1.into(), D1);
-        pc.record_quiz("apple", false, T1.into(), D2);
-        pc.record_quiz("apple", true, T2.into(), D2);
+        pc.set_memorized("apple", Ko, true, T1.into());
+        pc.record_quiz("apple", Ko, true, T1.into(), D1);
+        pc.record_quiz("apple", Ko, false, T1.into(), D2);
+        pc.record_quiz("apple", Ko, true, T2.into(), D2);
         let mut mac = Progress::new("mac");
-        mac.set_memorized("apple", true, T1.into());
-        mac.record_quiz("apple", true, T2.into(), D2);
+        mac.set_memorized("apple", Ko, true, T1.into());
+        mac.record_quiz("apple", Ko, true, T2.into(), D2);
         pc.merge(&mac);
 
         assert_eq!(pc.quiz_days["pc"][D2], QuizCount { asked: 2, correct: 1 });
-        assert_eq!(pc.quiz_since(D2), QuizCount { asked: 3, correct: 2 }); // 두 기기 합
-        assert_eq!(pc.quiz_since(D1), QuizCount { asked: 4, correct: 3 });
-        assert_eq!(pc.quiz_since("2026-11-04"), QuizCount::default());
+        assert_eq!(pc.quiz_since(D2, Ko), QuizCount { asked: 3, correct: 2 }); // 두 기기 합
+        assert_eq!(pc.quiz_since(D1, Ko), QuizCount { asked: 4, correct: 3 });
+        assert_eq!(pc.quiz_since("2026-11-04", Ko), QuizCount::default());
     }
 
     #[test]
     fn merge_quiz_days_takes_larger_count_without_double_counting() {
         let mut pc = Progress::new("pc");
-        pc.set_memorized("apple", true, T1.into());
-        pc.record_quiz("apple", true, T1.into(), D1);
+        pc.set_memorized("apple", Ko, true, T1.into());
+        pc.record_quiz("apple", Ko, true, T1.into(), D1);
         let mut mac = Progress::new("mac");
         mac.merge(&pc); // 맥 파일에 PC의 1문제가 실려 있다
-        pc.record_quiz("apple", true, T2.into(), D1); // 그 뒤 PC에서 한 문제 더
+        pc.record_quiz("apple", Ko, true, T2.into(), D1); // 그 뒤 PC에서 한 문제 더
 
         assert!(!pc.merge(&mac)); // 옛 값이 실려 와도 그대로
-        assert_eq!(pc.quiz_since(D1).asked, 2);
+        assert_eq!(pc.quiz_since(D1, Ko).asked, 2);
         assert!(mac.merge(&pc));
         assert!(!mac.merge(&pc)); // 같은 걸 또 합쳐도 늘지 않는다
-        assert_eq!(mac.quiz_since(D1).asked, 2);
+        assert_eq!(mac.quiz_since(D1, Ko).asked, 2);
     }
 
     #[test]
@@ -547,55 +634,55 @@ mod tests {
     #[test]
     fn quiz_wrong_resets_streak_but_keeps_counts() {
         let mut p = Progress::new("pc");
-        p.set_memorized("apple", true, T1.into());
-        p.record_quiz("apple", true, T1.into(), D1);
-        p.record_quiz("apple", true, T1.into(), D1);
-        assert_eq!(p.quiz_stats("apple"), QuizStats { asked: 2, correct: 2, streak: 2 });
-        p.record_quiz("apple", false, T2.into(), D1);
-        assert_eq!(p.quiz_stats("apple"), QuizStats { asked: 3, correct: 2, streak: 0 });
+        p.set_memorized("apple", Ko, true, T1.into());
+        p.record_quiz("apple", Ko, true, T1.into(), D1);
+        p.record_quiz("apple", Ko, true, T1.into(), D1);
+        assert_eq!(p.quiz_stats("apple", Ko), QuizStats { asked: 2, correct: 2, streak: 2 });
+        p.record_quiz("apple", Ko, false, T2.into(), D1);
+        assert_eq!(p.quiz_stats("apple", Ko), QuizStats { asked: 3, correct: 2, streak: 0 });
         // 못 외웠어요로 되돌리고 다시 외워도 퀴즈 기록은 남는다
-        p.set_memorized("apple", false, T2.into());
-        p.set_memorized("apple", true, T2.into());
-        assert_eq!(p.quiz_stats("apple").asked, 3);
+        p.set_memorized("apple", Ko, false, T2.into());
+        p.set_memorized("apple", Ko, true, T2.into());
+        assert_eq!(p.quiz_stats("apple", Ko).asked, 3);
     }
 
     #[test]
     fn five_in_a_row_is_mastered_and_forgetting_starts_over() {
         let mut p = Progress::new("pc");
-        p.set_memorized("apple", true, T1.into());
+        p.set_memorized("apple", Ko, true, T1.into());
         for _ in 0..MASTERED_STREAK - 1 {
-            p.record_quiz("apple", true, T1.into(), D1);
+            p.record_quiz("apple", Ko, true, T1.into(), D1);
         }
-        assert!(!p.quiz_stats("apple").mastered());
-        p.record_quiz("apple", true, T1.into(), D1);
-        assert!(p.quiz_stats("apple").mastered());
+        assert!(!p.quiz_stats("apple", Ko).mastered());
+        p.record_quiz("apple", Ko, true, T1.into(), D1);
+        assert!(p.quiz_stats("apple", Ko).mastered());
 
         // [못 외웠어요] → 연속 횟수만 처음부터, 나온·맞힌 횟수는 남는다. 다른 기기에도 이기게 시각을 바꾼다
-        p.set_memorized("apple", false, T2.into());
-        p.set_memorized("apple", true, T2.into());
-        assert_eq!(p.quiz_stats("apple"), QuizStats { asked: 5, correct: 5, streak: 0 });
-        assert_eq!(p.words["apple"].quiz.as_ref().unwrap().at, T2);
+        p.set_memorized("apple", Ko, false, T2.into());
+        p.set_memorized("apple", Ko, true, T2.into());
+        assert_eq!(p.quiz_stats("apple", Ko), QuizStats { asked: 5, correct: 5, streak: 0 });
+        assert_eq!(p.words["apple"].ko.quiz.as_ref().unwrap().at, T2);
     }
 
     #[test]
     fn quiz_on_a_new_word_creates_a_not_memorized_record() {
         let mut p = Progress::new("pc");
-        p.record_quiz("apple", true, T1.into(), D1);
-        assert!(!p.is_memorized("apple"));
-        assert_eq!(p.quiz_stats("apple").asked, 1);
-        assert_eq!(p.quiz_since(D1).asked, 1);
+        p.record_quiz("apple", Ko, true, T1.into(), D1);
+        assert!(!p.is_memorized("apple", Ko));
+        assert_eq!(p.quiz_stats("apple", Ko).asked, 1);
+        assert_eq!(p.quiz_since(D1, Ko).asked, 1);
     }
 
     #[test]
     fn merge_quiz_newest_wins_without_touching_memorized_date() {
         let mut pc = Progress::new("pc");
-        pc.set_memorized("apple", true, T1.into());
+        pc.set_memorized("apple", Ko, true, T1.into());
         let mut mac = pc.clone();
-        mac.record_quiz("apple", true, T2.into(), D1);
+        mac.record_quiz("apple", Ko, true, T2.into(), D1);
 
         assert!(pc.merge(&mac));
-        assert_eq!(pc.quiz_stats("apple").correct, 1);
-        assert_eq!(pc.words["apple"].at, T1);
+        assert_eq!(pc.quiz_stats("apple", Ko).correct, 1);
+        assert_eq!(pc.words["apple"].ko.at, T1);
         assert!(!mac.merge(&pc));
     }
 
@@ -611,10 +698,84 @@ mod tests {
     fn file_format_matches_plan() {
         let mut progress = Progress::new("pc-1");
         progress.select_book("middle", "2026-10-27T11:00:00.000Z".into());
-        progress.set_memorized("change", true, "2026-10-27T12:03:00.000Z".into());
+        progress.set_memorized("change", Ko, true, "2026-10-27T12:03:00.000Z".into());
         let json: serde_json::Value = serde_json::to_value(&progress).unwrap();
         assert_eq!(json["device"], "pc-1");
         assert_eq!(json["selectedBook"]["value"], "middle");
         assert_eq!(json["words"]["change"]["memorized"], true);
+        assert!(json["words"]["change"].get("en").is_none(), "손대지 않은 영어 → 뜻은 파일에 쓰지 않는다");
+
+        progress.set_memorized("change", En, true, "2026-12-21T09:00:00.000Z".into());
+        let json: serde_json::Value = serde_json::to_value(&progress).unwrap();
+        assert_eq!(json["words"]["change"]["en"]["memorized"], true);
+        assert_eq!(json["words"]["change"]["memorized"], true, "뜻 → 영어 칸은 그대로");
+    }
+
+    /// 0.1.19까지의 파일: 외운 기록, 퀴즈 기록, 퀴즈 횟수가 모두 뜻 → 영어로 읽히고 영어 → 뜻은 비어 있다
+    #[test]
+    fn old_file_reads_as_meaning_to_english() {
+        let old = r#"{
+            "device": "pc-1",
+            "words": {
+                "rat": { "memorized": true, "at": "2026-12-01T00:00:00.000Z",
+                         "quiz": { "value": { "asked": 6, "correct": 5, "streak": 5 }, "at": "2026-12-02T00:00:00.000Z" } },
+                "mouse": { "memorized": false, "at": "2026-12-03T00:00:00.000Z" }
+            },
+            "quizDays": { "pc-1": { "2026-12-02": { "asked": 6, "correct": 5 } } }
+        }"#;
+        let p: Progress = serde_json::from_str(old).unwrap();
+        assert!(p.is_memorized("rat", Ko) && !p.is_memorized("rat", En));
+        assert!(p.quiz_stats("rat", Ko).mastered());
+        assert_eq!(p.quiz_stats("rat", En), QuizStats::default());
+        assert!(!p.is_memorized("mouse", Ko));
+        assert_eq!(p.quiz_since("2026-12-01", Ko).asked, 6);
+        assert_eq!(p.quiz_since("2026-12-01", En), QuizCount::default());
+        // 다시 써도 옛 형식 그대로라서 옛 버전 앱이 그대로 읽는다
+        let saved = serde_json::to_value(&p).unwrap();
+        assert_eq!(saved, serde_json::from_str::<serde_json::Value>(old).unwrap());
+    }
+
+    #[test]
+    fn directions_keep_separate_records() {
+        let mut p = Progress::new("pc");
+        p.set_memorized("rat", Ko, true, T1.into());
+        for _ in 0..MASTERED_STREAK {
+            p.record_quiz("rat", En, true, T2.into(), D1);
+        }
+        assert!(p.quiz_stats("rat", En).mastered());
+        assert_eq!(p.quiz_stats("rat", Ko), QuizStats::default(), "영어 → 뜻을 풀어도 뜻 → 영어 기록은 그대로");
+        assert_eq!(p.quiz_since(D1, En).asked, MASTERED_STREAK);
+        assert_eq!(p.quiz_since(D1, Ko), QuizCount::default());
+        assert!(!p.is_memorized("rat", En), "퀴즈 기록만으로는 외운 단어가 아니다");
+
+        p.set_memorized("rat", Ko, false, T2.into());
+        assert!(!p.is_memorized_any("rat"));
+        p.set_memorized("rat", En, true, T2.into());
+        assert!(p.is_memorized_any("rat") && !p.is_memorized("rat", Ko));
+        assert!(p.quiz_stats("rat", En).mastered(), "외웠어요는 연속 횟수를 건드리지 않는다");
+    }
+
+    #[test]
+    fn merge_each_direction_separately() {
+        let mut pc = Progress::new("pc");
+        pc.set_memorized("rat", Ko, true, T2.into());
+        let mut mac = Progress::new("mac");
+        mac.set_memorized("rat", Ko, false, T1.into()); // 더 옛날 기록이라 진다
+        mac.set_memorized("rat", En, true, T1.into());
+        mac.record_quiz("rat", En, true, T1.into(), D1);
+
+        assert!(pc.merge(&mac));
+        assert!(pc.is_memorized("rat", Ko) && pc.is_memorized("rat", En));
+        assert_eq!(pc.quiz_stats("rat", En).correct, 1);
+        assert_eq!(pc.quiz_since(D1, En).asked, 1);
+        assert!(!pc.merge(&mac), "같은 걸 또 합치면 그대로");
+
+        // 영어 → 뜻만 건드린 단어: 빈 뜻 → 영어 칸이 다른 기기의 외운 기록을 이기지 않는다
+        let mut a = Progress::new("a");
+        a.record_quiz("mouse", En, true, T2.into(), D1);
+        let mut b = Progress::new("b");
+        b.set_memorized("mouse", Ko, true, T1.into());
+        a.merge(&b);
+        assert!(a.is_memorized("mouse", Ko));
     }
 }
