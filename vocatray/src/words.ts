@@ -1,4 +1,4 @@
-// 외운 단어 창: 최근에 외운 것부터, 검색, [못 외웠어요]로 되돌리기. 퀴즈 방향(영어 → 뜻 / 뜻 → 영어)마다 따로 본다.
+// 외운 단어 창 — 최근에 외운 것부터, 검색, [못 외웠어요]로 되돌리기.
 // 탭: 전체 / 진짜 외운 단어(퀴즈 5번 연속 맞힘) / 그냥 외운 단어. 전체에선 진짜 외운 단어를 맨 위에 다른 색으로
 import { invoke } from "@tauri-apps/api/core";
 import "./theme";
@@ -10,9 +10,10 @@ type MemorizedWord = { key: string; at: string; word: Word; quiz: { asked: numbe
 type Tab = "all" | "mastered" | "plain";
 
 const search = $<HTMLInputElement>("search");
-const mode = $<HTMLSelectElement>("mode");
 const list = $("list");
 const empty = $("empty");
+const reset = $<HTMLButtonElement>("reset");
+const resetHint = $("reset-hint");
 const tabs = [...$("tabs").querySelectorAll<HTMLButtonElement>("[data-tab]")];
 const TABS: Record<Tab, { label: string; has: (m: MemorizedWord) => boolean; empty: string }> = {
   all: { label: "전체", has: () => true, empty: "아직 외운 단어가 없어요." },
@@ -20,14 +21,14 @@ const TABS: Record<Tab, { label: string; has: (m: MemorizedWord) => boolean; emp
   plain: { label: "그냥 외운 단어", has: (m) => !m.mastered, empty: "그냥 외운 단어가 없어요. 모두 진짜 외웠어요!" },
 };
 let words: MemorizedWord[] = [];
-// 작은 창은 포커스를 잃을 때마다 닫히므로 고른 탭과 방향을 기억해 둔다
+// 작은 창은 포커스를 잃을 때마다 닫히므로 고른 탭을 기억해 둔다
 let tab: Tab = (["mastered", "plain"] as const).find((t) => t === localStorage.getItem("words-tab")) ?? "all";
-mode.value = localStorage.getItem("words-mode") === "ko" ? "ko" : "en";
 
 const meaning = (w: Word) => w.senses.map((s) => `${s.pos} ${s.ko}`).join(" · ");
 const day = (at: string) => new Date(at).toLocaleDateString("ko-KR", { month: "numeric", day: "numeric" });
 
 function render() {
+  reset.disabled = words.length === 0;
   for (const button of tabs) {
     const t = button.dataset.tab as Tab;
     button.setAttribute("aria-selected", String(t === tab));
@@ -48,7 +49,7 @@ function render() {
       const text = el("div", "text", "");
       text.append(head, el("div", "ko", meaning(m.word)));
       const forget = el("button", "btn", "못 외웠어요");
-      forget.addEventListener("click", () => invoke("forget_word", { key: m.key, mode: mode.value }));
+      forget.addEventListener("click", () => invoke("forget_word", { key: m.key }));
       const row = el("li", m.mastered ? "row mastered" : "row", "");
       row.append(text, forget);
       return row;
@@ -65,15 +66,33 @@ for (const button of tabs) {
 }
 
 async function load() {
-  words = await invoke<MemorizedWord[]>("memorized_words", { mode: mode.value });
+  words = await invoke<MemorizedWord[]>("memorized_words");
   render();
 }
 
-search.addEventListener("input", render);
-mode.addEventListener("change", () => {
-  localStorage.setItem("words-mode", mode.value);
-  load();
+// [초기화]: 두 번 눌러야 한다. 작은 창은 확인 대화상자를 띄우면 포커스를 잃고 닫혀서 버튼 안에서 확인한다
+let armed = 0;
+function disarm() {
+  clearTimeout(armed);
+  armed = 0;
+  reset.textContent = "초기화";
+  reset.classList.remove("danger");
+  resetHint.hidden = true;
+}
+reset.addEventListener("click", () => {
+  if (armed) {
+    disarm();
+    invoke("reset_memorized");
+    return;
+  }
+  reset.textContent = "정말 초기화";
+  reset.classList.add("danger");
+  resetHint.textContent = `외운 단어 ${words.length}개를 모두 못 외운 단어로 되돌려요. 진짜 외운 단어도 처음부터 세고, 퀴즈 정답률은 남아요.`;
+  resetHint.hidden = false;
+  armed = window.setTimeout(disarm, 4000);
 });
+
+search.addEventListener("input", render);
 // 카드·퀴즈·다른 컴퓨터에서 기록이 바뀌면 다시 읽는다
 listen("progress", load);
 load();

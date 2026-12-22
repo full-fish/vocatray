@@ -30,6 +30,12 @@
   filter: brightness(1.08);
 }
 
+.btn:disabled {
+  opacity: 0.4;
+  filter: none;
+  cursor: default;
+}
+
 .btn.accent {
   background: var(--accent);
   color: var(--accent-text);
@@ -59,7 +65,6 @@
 }
 
 #search,
-#mode,
 #book,
 #scope,
 #dir,
@@ -77,7 +82,6 @@
 
 /* 브라우저 기본 포커스 고리는 어두운 화면에서 굵은 흰 테두리라 깨져 보인다 → 강조색 테두리로 */
 #search:focus-visible,
-#mode:focus-visible,
 #book:focus-visible,
 #scope:focus-visible,
 #dir:focus-visible,
@@ -85,12 +89,6 @@
   outline: none;
   border-color: var(--accent);
   box-shadow: 0 0 0 1px var(--accent);
-}
-
-/* 외운 단어 창의 방향 고르기: 글자 길이만큼만, 남는 폭은 검색칸이 갖는다 */
-#mode {
-  flex: none;
-  cursor: pointer;
 }
 
 .tabs {
