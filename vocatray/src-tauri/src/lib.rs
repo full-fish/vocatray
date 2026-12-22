@@ -1042,7 +1042,12 @@ pub fn run() {
             let data_dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&data_dir)?;
             let device = store::load_or_create_device(&data_dir)?;
-            let progress = store::load_progress(&data_dir, &device.device_id)?;
+            let mut progress = store::load_progress(&data_dir, &device.device_id)?;
+            if progress.copy_memorized_to_en()
+                && let Err(e) = store::save_progress(&data_dir, &progress)
+            {
+                eprintln!("학습 기록 저장 실패: {e}");
+            }
             let settings = store::load_settings(&data_dir);
             let saved_word = settings.current_word.clone();
             let mut state = AppState {

@@ -148,11 +148,29 @@ pub struct Progress {
     /// 영어 → 뜻 퀴즈 횟수
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub en_quiz_days: QuizDays,
+    /// 그전에 외운 단어를 영어 → 뜻에도 외운 단어로 옮겼다 (`copy_memorized_to_en`). 이 기기 파일에만 두고 합치지 않는다
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub en_copied: bool,
 }
 
 impl Progress {
     pub fn new(device: &str) -> Self {
         Self { device: device.to_string(), ..Self::default() }
+    }
+
+    /// 0.1.20은 그때까지 외운 단어를 뜻 → 영어에만 두어서 영어 → 뜻 퀴즈에 외운 단어가 하나도 없었다.
+    /// 카드의 [외웠어요]처럼 두 방향 모두 외운 단어로 친다: 영어 → 뜻으로 정한 적 없는 단어만, 외운 날짜는 그대로,
+    /// 퀴즈 기록은 옮기지 않는다 (영어 → 뜻의 진짜 외운 단어는 처음부터). 기기마다 켤 때 한 번. 처음 옮겼으면 true
+    pub fn copy_memorized_to_en(&mut self) -> bool {
+        if self.en_copied {
+            return false;
+        }
+        for record in self.words.values_mut().filter(|r| r.ko.memorized && r.en.at.is_empty()) {
+            record.en.memorized = true;
+            record.en.at = record.ko.at.clone();
+        }
+        self.en_copied = true;
+        true
     }
 
     /// 아무 기록도 없다 (새로 시작했거나 파일이 지워지거나 깨졌다)
@@ -733,6 +751,39 @@ mod tests {
         // 다시 써도 옛 형식 그대로라서 옛 버전 앱이 그대로 읽는다
         let saved = serde_json::to_value(&p).unwrap();
         assert_eq!(saved, serde_json::from_str::<serde_json::Value>(old).unwrap());
+    }
+
+    /// 켤 때 한 번: 뜻 → 영어로 외운 단어가 영어 → 뜻에도 외운 단어가 된다. 퀴즈 기록은 옮기지 않는다
+    #[test]
+    fn memorized_words_are_copied_to_english_to_meaning_once() {
+        let mut p = Progress::new("pc");
+        p.set_memorized("rat", Ko, true, T1.into());
+        for _ in 0..MASTERED_STREAK {
+            p.record_quiz("rat", Ko, true, T2.into(), D1);
+        }
+        p.set_memorized("mouse", Ko, false, T1.into());
+        p.set_memorized("cat", Ko, true, T1.into());
+        p.set_memorized("cat", En, false, T2.into()); // 영어 → 뜻으로 이미 정한 단어는 그대로
+
+        assert!(p.copy_memorized_to_en());
+        assert!(p.is_memorized("rat", En));
+        assert_eq!(p.words["rat"].en.at, T1, "외운 날짜는 그대로");
+        assert_eq!(p.quiz_stats("rat", En), QuizStats::default(), "진짜 외운 단어는 처음부터");
+        assert!(p.quiz_stats("rat", Ko).mastered(), "뜻 → 영어 기록은 그대로");
+        assert!(!p.is_memorized("mouse", En));
+        assert!(!p.is_memorized("cat", En));
+        assert_eq!(serde_json::to_value(&p).unwrap()["enCopied"], true);
+
+        // 한 번 옮긴 뒤로는 다시 옮기지 않는다: 영어 → 뜻에서 되돌린 단어가 다시 켤 때 살아나지 않게
+        p.set_memorized("rat", En, false, T2.into());
+        p.set_memorized("dog", Ko, true, T2.into());
+        assert!(!p.copy_memorized_to_en());
+        assert!(!p.is_memorized("rat", En) && !p.is_memorized("dog", En));
+
+        // 표시는 이 기기 파일에만: 다른 기기 기록을 합쳐도 따라오지 않는다
+        let mut other = Progress::new("mac");
+        other.merge(&p);
+        assert!(!other.en_copied);
     }
 
     #[test]
