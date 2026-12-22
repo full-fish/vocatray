@@ -99,6 +99,16 @@ impl Progress {
         self.words.insert(key.to_string(), WordRecord { memorized, at, quiz });
     }
 
+    /// 외운 단어를 모두 "못 외웠어요"로 되돌린다. 진짜 외운 단어도 처음부터 (`set_memorized`), 퀴즈에 나온 횟수와 맞힌 횟수는 남는다.
+    /// 지우지 않고 하나씩 되돌려 두어서 동기화 때 다른 기기의 옛 "외웠음"을 이긴다. 되돌린 단어 수
+    pub fn forget_all(&mut self, at: &str) -> usize {
+        let keys: Vec<String> = self.words.iter().filter(|(_, r)| r.memorized).map(|(key, _)| key.clone()).collect();
+        for key in &keys {
+            self.set_memorized(key, false, at.to_string());
+        }
+        keys.len()
+    }
+
     pub fn quiz_stats(&self, key: &str) -> QuizStats {
         self.words.get(key).and_then(|r| r.quiz.as_ref()).map(|q| q.value).unwrap_or_default()
     }
@@ -437,6 +447,28 @@ mod tests {
         assert!(pc.merge(&mac));
         assert!(pc.is_memorized("apple") && pc.is_memorized("banana"));
         assert_eq!(pc.device, "pc");
+    }
+
+    #[test]
+    fn forget_all_starts_over_but_keeps_quiz_counts() {
+        let mut pc = Progress::new("pc");
+        pc.set_memorized("apple", true, T1.into());
+        for _ in 0..MASTERED_STREAK {
+            pc.record_quiz("apple", true, T1.into(), "2026-10-27");
+        }
+        pc.set_memorized("banana", false, T1.into());
+        let mac = pc.clone(); // 아직 초기화를 모르는 다른 기기
+
+        assert_eq!(pc.forget_all(T2), 1);
+        assert!(!pc.is_memorized("apple"));
+        let stats = pc.quiz_stats("apple");
+        assert_eq!((stats.asked, stats.correct, stats.streak), (MASTERED_STREAK, MASTERED_STREAK, 0), "진짜 외운 단어도 처음부터");
+        assert_eq!(pc.words["banana"].at, T1, "못 외운 단어는 그대로");
+        assert_eq!(pc.forget_all(T2), 0);
+
+        pc.merge(&mac);
+        assert!(!pc.is_memorized("apple"), "다른 기기의 옛 외운 기록이 되살아나지 않는다");
+        assert_eq!(pc.quiz_stats("apple").streak, 0);
     }
 
     #[test]

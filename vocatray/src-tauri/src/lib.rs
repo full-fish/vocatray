@@ -621,6 +621,19 @@ fn forget_word(app: AppHandle, key: String) {
     progress_changed(&app);
 }
 
+/// 외운 단어 창의 [초기화]: 한 퀴즈로 다 외운 뒤 다른 퀴즈를 처음부터 하려고 외운 단어를 모두 되돌린다 (`Progress::forget_all`).
+#[tauri::command]
+fn reset_memorized(app: AppHandle) {
+    {
+        let mut s = lock(&app);
+        if s.progress.forget_all(&store::now()) == 0 {
+            return;
+        }
+        s.save();
+    }
+    progress_changed(&app);
+}
+
 /// 내 기록이 바뀌었다 — 동기화 스레드에 알리고, 열려 있는 외운 단어 창이 다시 읽게 한다.
 fn progress_changed(app: &AppHandle) {
     sync::notify(app, sync::Command::Changed);
@@ -1002,6 +1015,7 @@ pub fn run() {
             fit_popup,
             memorized_words,
             forget_word,
+            reset_memorized,
             quiz_word,
             quiz_answer,
             book_list,

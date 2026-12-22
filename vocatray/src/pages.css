@@ -30,6 +30,12 @@
   filter: brightness(1.08);
 }
 
+.btn:disabled {
+  opacity: 0.4;
+  filter: none;
+  cursor: default;
+}
+
 .btn.accent {
   background: var(--accent);
   color: var(--accent-text);

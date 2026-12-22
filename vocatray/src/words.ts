@@ -12,6 +12,8 @@ type Tab = "all" | "mastered" | "plain";
 const search = $<HTMLInputElement>("search");
 const list = $("list");
 const empty = $("empty");
+const reset = $<HTMLButtonElement>("reset");
+const resetHint = $("reset-hint");
 const tabs = [...$("tabs").querySelectorAll<HTMLButtonElement>("[data-tab]")];
 const TABS: Record<Tab, { label: string; has: (m: MemorizedWord) => boolean; empty: string }> = {
   all: { label: "전체", has: () => true, empty: "아직 외운 단어가 없어요." },
@@ -26,6 +28,7 @@ const meaning = (w: Word) => w.senses.map((s) => `${s.pos} ${s.ko}`).join(" · "
 const day = (at: string) => new Date(at).toLocaleDateString("ko-KR", { month: "numeric", day: "numeric" });
 
 function render() {
+  reset.disabled = words.length === 0;
   for (const button of tabs) {
     const t = button.dataset.tab as Tab;
     button.setAttribute("aria-selected", String(t === tab));
@@ -66,6 +69,28 @@ async function load() {
   words = await invoke<MemorizedWord[]>("memorized_words");
   render();
 }
+
+// [초기화]: 두 번 눌러야 한다. 작은 창은 확인 대화상자를 띄우면 포커스를 잃고 닫혀서 버튼 안에서 확인한다
+let armed = 0;
+function disarm() {
+  clearTimeout(armed);
+  armed = 0;
+  reset.textContent = "초기화";
+  reset.classList.remove("danger");
+  resetHint.hidden = true;
+}
+reset.addEventListener("click", () => {
+  if (armed) {
+    disarm();
+    invoke("reset_memorized");
+    return;
+  }
+  reset.textContent = "정말 초기화";
+  reset.classList.add("danger");
+  resetHint.textContent = `외운 단어 ${words.length}개를 모두 못 외운 단어로 되돌려요. 진짜 외운 단어도 처음부터 세고, 퀴즈 정답률은 남아요.`;
+  resetHint.hidden = false;
+  armed = window.setTimeout(disarm, 4000);
+});
 
 search.addEventListener("input", render);
 // 카드·퀴즈·다른 컴퓨터에서 기록이 바뀌면 다시 읽는다
