@@ -13,11 +13,6 @@
     <main class="page">
       <div class="bar">
         <input id="search" type="search" placeholder="검색 — 영어 또는 뜻" autocomplete="off" />
-        <!-- 외운 기록은 퀴즈 방향마다 따로 (뜻 → 영어에 쓰기도 들어간다) -->
-        <select id="mode" aria-label="퀴즈 방향">
-          <option value="en">영어 → 뜻</option>
-          <option value="ko">뜻 → 영어</option>
-        </select>
       </div>
       <!-- 진짜 외운 단어 = 퀴즈를 5번 연속 맞힌 단어. 탭 이름 옆 숫자는 words.ts가 채운다 -->
       <div id="tabs" class="tabs" role="tablist" aria-label="외운 단어 나누기">
